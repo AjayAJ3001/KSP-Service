@@ -249,19 +249,35 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
     // Negative: expenses exceeded advance -> manager/office needs to pay balance amount to driver
     query(
       `WITH manager_driver_advances AS (
-         SELECT da.driver_id, da.amount, da.trip_id
+         SELECT da.driver_id,
+                da.amount,
+                da.trip_id,
+                CASE WHEN da.trip_id IS NULL
+                  THEN COALESCE(gu.name, cu.name, 'Manager') || CASE WHEN COALESCE(gu.role, cu.role) = 'ADMIN' THEN ' (Admin)' WHEN COALESCE(gu.role, cu.role) = 'OWNER' THEN ' (Owner)' ELSE ' (Manager)' END
+                  ELSE NULL
+                END as without_trip_giver_name
          FROM driver_advances da
+         LEFT JOIN users gu ON gu.id = da.manager_id
+         LEFT JOIN users cu ON cu.id = da.created_by
          WHERE ${daFilter}
 
          UNION ALL
 
-         SELECT ta.driver_id, ta.amount, ta.trip_id
+         SELECT ta.driver_id,
+                ta.amount,
+                ta.trip_id,
+                CASE WHEN ta.trip_id IS NULL
+                  THEN COALESCE(gu.name, cu.name, 'Manager') || CASE WHEN COALESCE(gu.role, cu.role) = 'ADMIN' THEN ' (Admin)' WHEN COALESCE(gu.role, cu.role) = 'OWNER' THEN ' (Owner)' ELSE ' (Manager)' END
+                  ELSE NULL
+                END as without_trip_giver_name
          FROM truck_advances ta
+         LEFT JOIN users gu ON gu.id = ta.manager_id
+         LEFT JOIN users cu ON cu.id = ta.created_by
          WHERE ta.driver_id IS NOT NULL ${taFilter}
 
          UNION ALL
 
-         SELECT tr.driver_id, COALESCE(tr.advance_paid, 0) as amount, tr.id as trip_id
+         SELECT tr.driver_id, COALESCE(tr.advance_paid, 0) as amount, tr.id as trip_id, NULL::text as without_trip_giver_name
          FROM trips tr
          WHERE tr.driver_id IS NOT NULL 
            AND tr.status NOT IN ('CANCELLED', 'DRAFT')
@@ -272,8 +288,12 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
 
          UNION ALL
 
-         SELECT oa.driver_id, oa.amount, NULL::integer as trip_id
+         SELECT oa.driver_id,
+                oa.amount,
+                NULL::integer as trip_id,
+                COALESCE(o.name, 'Owner') || ' (Owner)' as without_trip_giver_name
          FROM owner_advances oa
+         LEFT JOIN owners o ON o.id = oa.owner_id
          WHERE oa.driver_id IS NOT NULL
            ${oaFilter}
        ),
@@ -287,6 +307,21 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
              FROM manager_driver_advances mda
              WHERE mda.driver_id = d.id
            ), 0) as total_advance_given,
+           COALESCE((
+             SELECT SUM(mda.amount)
+             FROM manager_driver_advances mda
+             WHERE mda.driver_id = d.id AND mda.trip_id IS NOT NULL
+           ), 0) as trip_advance_given,
+           COALESCE((
+             SELECT SUM(mda.amount)
+             FROM manager_driver_advances mda
+             WHERE mda.driver_id = d.id AND mda.trip_id IS NULL
+           ), 0) as without_trip_advance_given,
+           (
+             SELECT STRING_AGG(DISTINCT mda.without_trip_giver_name, ', ')
+             FROM manager_driver_advances mda
+             WHERE mda.driver_id = d.id AND mda.trip_id IS NULL AND mda.without_trip_giver_name IS NOT NULL
+           ) as without_trip_given_by,
            COALESCE((
              SELECT SUM(
                COALESCE(s.total_expenses, (SELECT SUM(de.amount) FROM driver_expenses de WHERE de.trip_id = t.id), 0)
@@ -315,6 +350,9 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
          driver_name,
          driver_mobile,
          total_advance_given,
+         trip_advance_given,
+         without_trip_advance_given,
+         without_trip_given_by,
          total_expenses,
          total_settled_cash_paid,
          (total_advance_given + total_settled_cash_paid - total_expenses) as balance_in_manager_hand
@@ -336,6 +374,9 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
     driver_name: r.driver_name,
     driver_mobile: r.driver_mobile,
     total_advance_given: parseFloat(r.total_advance_given),
+    trip_advance_given: parseFloat(r.trip_advance_given || 0),
+    without_trip_advance_given: parseFloat(r.without_trip_advance_given || 0),
+    without_trip_given_by: r.without_trip_given_by || null,
     total_expenses: parseFloat(r.total_expenses),
     balance_in_manager_hand: parseFloat(r.balance_in_manager_hand),
   }));

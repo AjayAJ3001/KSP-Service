@@ -112,13 +112,13 @@ function getThisWeekRange() {
   return { from: fmt(start), to: fmt(end) };
 }
 
-export const AdminSettlementsScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
+export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> = ({ navigation, route }) => {
   const { user } = useAuth();
   const isOwnerUser = user?.role === 'OWNER';
   const [items, setItems] = useState<Settlement[]>([]);
   const [total, setTotal] = useState(0);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(route?.params?.initialStatus || 'ALL');
   const [ownerFilter, setOwnerFilter] = useState('');
   const [vehicleFilter, setVehicleFilter] = useState('');
   const [partyFilter, setPartyFilter] = useState('');
@@ -184,6 +184,12 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any }> = ({ navigati
     setFromDate('');
     setToDate('');
   };
+
+  useEffect(() => {
+    if (route?.params?.initialStatus) {
+      setStatusFilter(route.params.initialStatus);
+    }
+  }, [route?.params?.initialStatus]);
 
   const loadLookups = useCallback(async () => {
     try {
@@ -402,9 +408,10 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any }> = ({ navigati
     const giverRole = String((s as any).advance_given_by_role || '').toUpperCase();
     const giverTag = giverRole === 'ADMIN' ? 'Admin' : giverRole === 'OWNER' ? 'Owner' : giverRole === 'MANAGER' ? 'Manager' : 'Admin';
     const ownName = String(s.advance_owner_name || '').trim();
+    const withoutTripGivenBy = String((s as any).without_trip_given_by || '').trim();
     const rows: { label: string; value: number; color: string; bg: string; sub?: string }[] = [
       { label: 'With trip', value: manager, color: '#1d4ed8', bg: '#eff6ff', sub: giverName ? `${giverTag}: ${giverName}` : undefined },
-      { label: 'Without trip', value: Math.max(withoutTrip, ownerAdvance), color: '#c2410c', bg: '#fff7ed', sub: ownName ? `Owner: ${ownName}` : undefined },
+      { label: 'Without trip', value: Math.max(withoutTrip, ownerAdvance), color: '#c2410c', bg: '#fff7ed', sub: withoutTripGivenBy ? `Given by: ${withoutTripGivenBy}` : ownName ? `Owner: ${ownName}` : undefined },
     ];
     const cashPaid = s.payment_mode !== 'ADJUSTED_ADVANCE' ? Math.round(Number(s.paid_amount || 0)) : 0;
     if (cashPaid > 0.5) {

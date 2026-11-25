@@ -6,6 +6,7 @@ interface StatCardProps {
   icon: React.ReactNode;
   variant?: 'primary' | 'warning' | 'success' | 'info';
   subtitle?: string;
+  onClick?: () => void;
 }
 
 export const StatCard: React.FC<StatCardProps> = ({
@@ -14,9 +15,26 @@ export const StatCard: React.FC<StatCardProps> = ({
   icon,
   variant = 'primary',
   subtitle,
+  onClick,
 }) => {
   return (
-    <div className="stat-card">
+    <div
+      className="stat-card"
+      onClick={onClick}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
+      style={onClick ? { cursor: 'pointer' } : undefined}
+    >
       <div className={`stat-icon ${variant}`}>
         {icon}
       </div>

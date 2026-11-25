@@ -222,6 +222,9 @@ interface DriverAdvanceModalProps {
     driver_name: string;
     driver_mobile?: string;
     total_advance_given: number;
+    trip_advance_given?: number;
+    without_trip_advance_given?: number;
+    without_trip_given_by?: string | null;
     total_expenses: number;
     balance_in_manager_hand: number;
   }[];
@@ -299,6 +302,9 @@ const DriverAdvanceModal: React.FC<DriverAdvanceModalProps> = ({
     : (currentDriver && currentDriver.balance_in_manager_hand > 0 ? currentDriver.balance_in_manager_hand : 0);
 
   const totalAdv = statement ? statement.summary.total_advance_given : (currentDriver?.total_advance_given || 0);
+  const withTripAdv = statement?.summary?.trip_advance_total ?? currentDriver?.trip_advance_given ?? null;
+  const withoutTripAdv = statement?.summary?.without_trip_advance_total ?? currentDriver?.without_trip_advance_given ?? null;
+  const withoutTripGivenBy = statement?.summary?.without_trip_given_by || currentDriver?.without_trip_given_by || '';
   const totalExp = statement ? statement.summary.total_expenses : (currentDriver?.total_expenses || 0);
   const totalSettledPaid = statement ? statement.summary.total_settled_cash_paid : 0;
   const managerAdvTotal = statement?.summary?.manager_advance_total ?? null;
@@ -567,6 +573,21 @@ const DriverAdvanceModal: React.FC<DriverAdvanceModalProps> = ({
                   <Text style={[mStyles.driverStatValueAdvance, { color: '#6d28d9' }]}>
                     {formatCurrency(totalAdv)}
                   </Text>
+                  {withTripAdv != null ? (
+                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#1d4ed8', marginTop: 2 }}>
+                      With trip {formatCurrency(withTripAdv)}
+                    </Text>
+                  ) : null}
+                  {withoutTripAdv != null ? (
+                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#c2410c', marginTop: 1 }}>
+                      Without trip {formatCurrency(withoutTripAdv)}
+                    </Text>
+                  ) : null}
+                  {withoutTripGivenBy ? (
+                    <Text style={{ fontSize: 9.5, fontWeight: '700', color: '#9a3412', marginTop: 1, textAlign: 'center' }}>
+                      Given by: {withoutTripGivenBy}
+                    </Text>
+                  ) : null}
                 </View>
                 <View style={[mStyles.driverStatCol, { flex: 1, borderLeftWidth: 1, borderLeftColor: '#ede9fe' }]}>
                   <Text style={mStyles.driverStatLabel}>TRIP EXPENSES</Text>
@@ -899,7 +920,7 @@ const DriverAdvanceModal: React.FC<DriverAdvanceModalProps> = ({
               >
                 <Text style={{ fontSize: 12, fontWeight: '800', color: COLORS.primary }}>
                   {story.kind === 'DIRECT_ADVANCE'
-                    ? `Direct Advance · ${story.date ? formatDateDMY(story.date) : ''}`
+                    ? `Without trip · Direct Advance · ${story.date ? formatDateDMY(story.date) : ''}`
                     : `Trip ${tripStories.slice(0, storyIdx + 1).filter((s) => s.kind === 'TRIP').length}${story.tripId ? `  ·  #${story.tripId}` : ''}${story.date ? `  ·  ${formatDateDMY(story.date)}` : ''}`}
                 </Text>
                 {story.kind === 'TRIP' ? (
@@ -927,7 +948,7 @@ const DriverAdvanceModal: React.FC<DriverAdvanceModalProps> = ({
                       story.advances.map((adv: any, i: number) => (
                         <View key={`${adv.id}-${i}`} style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 3 }}>
                           <Text style={{ fontSize: 12, color: '#334155', flex: 1, marginRight: 8 }}>
-                            {adv.given_by_role === 'Owner' ? 'Owner' : 'Manager'}: {adv.given_by_name || (adv.given_by_role === 'Owner' ? 'Owner' : 'Manager')}
+                            {adv.given_by_role || 'Manager'}: {adv.given_by_name || adv.given_by_role || 'Manager'}
                           </Text>
                           <Text style={{ fontSize: 12, fontWeight: '800', color: '#1e40af' }}>{formatCurrency(adv.amount)}</Text>
                         </View>
@@ -1161,6 +1182,12 @@ const DriverAdvanceModal: React.FC<DriverAdvanceModalProps> = ({
                   <Text style={mStyles.driverItemSub}>
                     Adv: {formatCurrency(b.total_advance_given)}  ·  Exp: {formatCurrency(b.total_expenses)}
                   </Text>
+                  {(b.without_trip_advance_given || 0) > 0 ? (
+                    <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#c2410c', marginTop: 2 }}>
+                      Without trip {formatCurrency(b.without_trip_advance_given || 0)}
+                      {b.without_trip_given_by ? ` · Given by: ${b.without_trip_given_by}` : ''}
+                    </Text>
+                  ) : null}
                 </View>
 
                 {bDeficit ? (

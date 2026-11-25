@@ -244,10 +244,16 @@ export const attachAdvanceBreakdown = async (rows: any[]): Promise<any[]> => {
   );
 
   const unmatchedAdvRes = !driverIds.length ? { rows: [] as any[] } : await query(
-    `SELECT driver_id, COALESCE(SUM(amount), 0) as amount
+    `SELECT driver_id,
+            COALESCE(SUM(amount), 0) as amount,
+            ARRAY_REMOVE(ARRAY_AGG(DISTINCT giver_label), NULL) as givers
      FROM (
-       SELECT da.driver_id, da.amount
+       SELECT da.driver_id,
+              da.amount,
+              COALESCE(gu.name, cu.name, 'Manager') || CASE WHEN COALESCE(gu.role, cu.role) = 'ADMIN' THEN ' (Admin)' WHEN COALESCE(gu.role, cu.role) = 'OWNER' THEN ' (Owner)' ELSE ' (Manager)' END as giver_label
        FROM driver_advances da
+       LEFT JOIN users gu ON gu.id = da.manager_id
+       LEFT JOIN users cu ON cu.id = da.created_by
        WHERE da.driver_id = ANY($1::int[])
          AND (
            da.trip_id IS NULL
@@ -257,8 +263,12 @@ export const attachAdvanceBreakdown = async (rows: any[]): Promise<any[]> => {
            )
          )
        UNION ALL
-       SELECT ta.driver_id, ta.amount
+       SELECT ta.driver_id,
+              ta.amount,
+              COALESCE(gu.name, cu.name, 'Manager') || CASE WHEN COALESCE(gu.role, cu.role) = 'ADMIN' THEN ' (Admin)' WHEN COALESCE(gu.role, cu.role) = 'OWNER' THEN ' (Owner)' ELSE ' (Manager)' END as giver_label
        FROM truck_advances ta
+       LEFT JOIN users gu ON gu.id = ta.manager_id
+       LEFT JOIN users cu ON cu.id = ta.created_by
        WHERE ta.driver_id = ANY($1::int[])
          AND ta.driver_id IS NOT NULL
          AND (
@@ -273,8 +283,13 @@ export const attachAdvanceBreakdown = async (rows: any[]): Promise<any[]> => {
     [driverIds]
   );
   const unmatchedByDriver = new Map<number, number>();
+  const unmatchedGiversByDriver = new Map<number, string[]>();
   for (const row of unmatchedAdvRes.rows) {
-    unmatchedByDriver.set(Number(row.driver_id), numAmt(row.amount));
+    const dId = Number(row.driver_id);
+    unmatchedByDriver.set(dId, numAmt(row.amount));
+    if (Array.isArray(row.givers)) {
+      unmatchedGiversByDriver.set(dId, row.givers.filter(Boolean));
+    }
   }
   const ownerUnmatchedByDriver = new Map<number, number>();
   const ownerUnmatchedRes = !driverIds.length ? { rows: [] as any[] } : await query(
@@ -475,6 +490,9 @@ export const attachAdvanceBreakdown = async (rows: any[]): Promise<any[]> => {
     const settled = String(row.settlement_status || '').toUpperCase() === 'SETTLED';
     const rawNeed = Math.round(rec.need_to_pay);
     const remainingNeed = settled ? 0 : Math.max(0, rawNeed - cashPaid);
+    const dGivers = unmatchedGiversByDriver.get(Number(row.driver_id)) || [];
+    const ownerLabels = ownerNames.filter(Boolean).map((n) => `${n} (Owner)`);
+    const combinedWithoutTripGivers = [...new Set([...dGivers, ...ownerLabels])];
     return {
       ...row,
       expense_items: expenseItems,
@@ -482,6 +500,7 @@ export const attachAdvanceBreakdown = async (rows: any[]): Promise<any[]> => {
       owner_given: rec.owner_given,
       advance_given_total: Math.round(rec.manager_advance + rec.owner_given),
       advance_owner_name: ownerNames.filter(Boolean).join(' + '),
+      without_trip_given_by: combinedWithoutTripGivers.join(', ') || null,
       without_trip_advance: Math.max(
         Math.round(
           (unmatchedByDriver.get(Number(row.driver_id)) || 0)

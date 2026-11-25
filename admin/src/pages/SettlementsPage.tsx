@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import * as XLSX from 'xlsx';
 import {
@@ -36,17 +37,18 @@ function getThisWeekRange() {
 export const SettlementsPage: React.FC = () => {
   const { user } = useAuth();
   const isOwnerUser = user?.role === 'OWNER';
+  const [searchParams] = useSearchParams();
   const [settlements, setSettlements] = useState<Settlement[]>([]);
   const [unsettledTrips, setUnsettledTrips] = useState<Trip[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [statusFilter, setStatusFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') || '');
   const [driverFilter, setDriverFilter] = useState('');
   const [vehicleFilter, setVehicleFilter] = useState('');
   const [ownerFilter, setOwnerFilter] = useState('');
   const [partyFilter, setPartyFilter] = useState('');
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
+  const [fromDate, setFromDate] = useState(() => searchParams.get('from_date') || '');
+  const [toDate, setToDate] = useState(() => searchParams.get('to_date') || '');
   const [isLoading, setIsLoading] = useState(false);
 
   // Lookups
@@ -755,6 +757,7 @@ export const SettlementsPage: React.FC = () => {
     const laterAdvanceAdjusted = paidAmount > 0 && !isCashDisbursement;
     const { needToPay, inHand } = settlementOutcome(s);
     const ownerName = String(s.advance_owner_name || '').trim();
+    const withoutTripGivenBy = String((s as any).without_trip_given_by || '').trim();
     const givenRole = String(s.advance_given_by_role || '').toUpperCase();
     const givenRoleLabel = givenRole === 'OWNER' ? 'Owner' : givenRole === 'ADMIN' ? 'Admin' : givenRole === 'MANAGER' ? 'Manager' : '';
     const givenName = String(s.advance_given_by_name || '').trim();
@@ -770,7 +773,7 @@ export const SettlementsPage: React.FC = () => {
     return {
       expenses, tripAdvance, ownerAdvance, ownerApplied, leftoverUsed, ownerBalance,
       priorDeficit, effectiveAdvance, paidAmount, isCashDisbursement, laterAdvanceAdjusted,
-      needToPay, inHand, ownerName, mode, advanceGivenBy, settledBy, tripStartedBy, withoutTrip, withTrip,
+      needToPay, inHand, ownerName, withoutTripGivenBy, mode, advanceGivenBy, settledBy, tripStartedBy, withoutTrip, withTrip,
     };
   };
 
@@ -1604,9 +1607,10 @@ export const SettlementsPage: React.FC = () => {
         const giver = advanceGiverText(s);
         const withoutTrip = Math.max(0, Math.round(Number(s.without_trip_advance || 0)));
         const ownName = String(s.advance_owner_name || '').trim();
+        const withoutTripGivenBy = String((s as any).without_trip_given_by || '').trim();
         const rows: { label: string; value: number; color: string; bg: string; sub?: string }[] = [
           { label: 'With trip', value: manager, color: '#1d4ed8', bg: '#eff6ff', sub: giver || undefined },
-          { label: 'Without trip', value: Math.max(withoutTrip, ownerAdvance), color: '#c2410c', bg: '#fff7ed', sub: ownName ? `Owner: ${ownName}` : undefined },
+          { label: 'Without trip', value: Math.max(withoutTrip, ownerAdvance), color: '#c2410c', bg: '#fff7ed', sub: withoutTripGivenBy ? `Given by: ${withoutTripGivenBy}` : ownName ? `Owner: ${ownName}` : undefined },
         ];
         const ownBalLabel = 'Balance in hand';
         const lessAmt = Math.round(Number(s.owner_applied || 0));
@@ -2597,9 +2601,9 @@ export const SettlementsPage: React.FC = () => {
                         </div>
                       )}
                       {row('Advance given without trip:', c.withoutTrip, { bg: '#fff7ed', color: '#c2410c' })}
-                      {!!(c.ownerName || c.ownerAdvance > 0) && (
+                      {!!(c.withoutTripGivenBy || c.ownerName || c.ownerAdvance > 0) && (
                         <div style={{ padding: '2px 14px 7px', fontSize: 11, fontWeight: 700, color: '#c2410c', background: '#fff7ed' }}>
-                          · Given by: Owner{c.ownerName ? ` — ${c.ownerName}` : ''}
+                          · Given by: {c.withoutTripGivenBy || `Owner${c.ownerName ? ` — ${c.ownerName}` : ''}`}
                         </div>
                       )}
                       {c.priorDeficit > 0 && row('Less: This trip advance adjusted to prior trip dues:', c.priorDeficit, { bg: '#fff7ed', color: '#c2410c', minus: true })}

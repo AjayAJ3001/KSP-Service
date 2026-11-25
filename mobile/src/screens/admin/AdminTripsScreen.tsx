@@ -46,7 +46,7 @@ import { expenseLinesFromItems } from '../../utils/expenseBreakdown';
 
 type TripStatusFilter = 'ALL' | 'NEW' | 'PAYMENT_PENDING' | 'PARTIALLY_PAID' | 'SETTLED' | 'CANCELLED';
 
-export const AdminTripsScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
+export const AdminTripsScreen: React.FC<{ navigation: any; route?: any }> = ({ navigation, route }) => {
   const { user } = useAuth();
   const isOwnerUser = user?.role === 'OWNER';
   const [trips, setTrips] = useState<Trip[]>([]);
@@ -54,15 +54,15 @@ export const AdminTripsScreen: React.FC<{ navigation: any }> = ({ navigation }) 
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [total, setTotal] = useState(0);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<TripStatusFilter>('ALL');
+  const [statusFilter, setStatusFilter] = useState<TripStatusFilter>(route?.params?.initialStatus || 'ALL');
   const [ownerFilter, setOwnerFilter] = useState('');
   const [vehicleFilter, setVehicleFilter] = useState('');
   const [pickerModalType, setPickerModalType] = useState<'owner' | 'vehicle' | null>(null);
   const [modalSearch, setModalSearch] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [pdfLoading, setPdfLoading] = useState<string | null>(null);
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
+  const [fromDate, setFromDate] = useState<string>(route?.params?.initialFromDate || '');
+  const [toDate, setToDate] = useState<string>(route?.params?.initialToDate || '');
   const [datePickerTarget, setDatePickerTarget] = useState<'from' | 'to' | 'trip' | null>(null);
   const [editingTrip, setEditingTrip] = useState<Trip | null>(null);
   const [viewTrip, setViewTrip] = useState<Trip | null>(null);
@@ -150,6 +150,18 @@ export const AdminTripsScreen: React.FC<{ navigation: any }> = ({ navigation }) 
       console.warn('Failed to load vehicles', e);
     }
   }, []);
+
+  useEffect(() => {
+    if (route?.params?.initialStatus !== undefined) {
+      setStatusFilter(route.params.initialStatus || 'ALL');
+    }
+    if (route?.params?.initialFromDate !== undefined) {
+      setFromDate(route.params.initialFromDate || '');
+    }
+    if (route?.params?.initialToDate !== undefined) {
+      setToDate(route.params.initialToDate || '');
+    }
+  }, [route?.params?.initialStatus, route?.params?.initialFromDate, route?.params?.initialToDate]);
 
   useEffect(() => {
     loadTrips();

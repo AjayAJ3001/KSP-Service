@@ -19,7 +19,9 @@ export const getDrivers = asyncHandler(async (req: AuthRequest, res: Response): 
 
   if (search) { conditions.push(`(name ILIKE $${paramIdx} OR mobile_number ILIKE $${paramIdx} OR license_number ILIKE $${paramIdx})`); params.push(`%${search}%`); paramIdx++; }
   if (status) { conditions.push(`status = $${paramIdx}`); params.push(status); paramIdx++; }
-  if (isFleetScoped(req)) {
+  // Skip fleet scope when fetching drivers for advance-giving so OWNER sees all active drivers
+  const forAdvance = req.query.for_advance === 'true';
+  if (isFleetScoped(req) && !forAdvance) {
     conditions.push(`id IN (
       SELECT t.driver_id FROM trips t
       WHERE ${sqlOwnerVehicleIn('t.vehicle_id', `$${paramIdx}`)} AND t.status NOT IN ('CANCELLED', 'DRAFT')

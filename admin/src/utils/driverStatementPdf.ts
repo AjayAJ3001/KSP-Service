@@ -124,6 +124,16 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
     : allStories;
   const withoutTripTotal = Math.round(parseFloat(String(data.summary.without_trip_advance_total || 0)) || 0)
     || tripStories.filter((s) => s.kind === 'DIRECT_ADVANCE').reduce((s, x) => s + Math.round(x.totalAdvance || 0), 0);
+  const withoutTripSummaryGivers = String((data.summary as any).without_trip_given_by || '').trim()
+    || [
+      ...new Set(
+        allStories
+          .filter((s) => s.kind === 'DIRECT_ADVANCE')
+          .flatMap((s) => s.advances)
+          .filter((a: any) => a.given_by_name)
+          .map((a: any) => `${a.given_by_name} (${a.given_by_role || 'Manager'})`)
+      ),
+    ].join(', ');
   const focus = options?.tripId ? tripStories[0] : null;
 
   let isDeficit = data.summary.is_deficit;
@@ -329,6 +339,17 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
         const ownName = ownAdv.map((a: any) => a.given_by_name).filter(Boolean)[0]
           || allStories.flatMap((s) => s.advances).find((a: any) => String(a.given_by_role || '') === 'Owner')?.given_by_name
           || '';
+        const directGivers = [
+          ...new Set(
+            (story.kind === 'DIRECT_ADVANCE'
+              ? story.advances
+              : allStories.filter((s) => s.kind === 'DIRECT_ADVANCE').flatMap((s) => s.advances)
+            )
+              .filter((a: any) => a.given_by_name)
+              .map((a: any) => `${a.given_by_name} (${a.given_by_role || 'Manager'})`)
+          ),
+        ].join(', ');
+        const withoutTripGivenBy = String(tripRow?.without_trip_given_by || directGivers || '').trim();
         const fromTrip = story.tripId ? (tripExpenseItemsById.get(Number(story.tripId)) || []) : [];
         const fromStory = (story.expenses || []).flatMap((e: any) => normalizeExpenseItems(e.expense_items));
         const exp = settlementExpenseBreakdown({
@@ -371,6 +392,7 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
             ownerAdvance,
             advanceGivenBy: mgrName,
             ownerName: ownName,
+            withoutTripGivenBy,
             withoutTrip,
             priorDeficit: reducedPrior,
             effectiveAdvance: Math.max(0, withTrip - reducedPrior),
@@ -464,6 +486,7 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
             <td style="border:1px solid #fed7aa;padding:8px 10px;background:#fff7ed;text-align:center;width:20%;">
               <div style="font-size:9px;font-weight:800;color:#c2410c;text-transform:uppercase;">Advance given without trip</div>
               <div style="font-size:15px;font-weight:800;color:#c2410c;">${formatCurrency(withoutTripTotal)}</div>
+              ${withoutTripSummaryGivers ? `<div style="font-size:8.5px;font-weight:700;color:#9a3412;margin-top:2px;">Given by: ${esc(withoutTripSummaryGivers)}</div>` : ''}
             </td>
             <td style="border:1px solid #bbf7d0;padding:8px 10px;background:#f0fdf4;text-align:center;width:20%;">
               <div style="font-size:9px;font-weight:800;color:#16a34a;text-transform:uppercase;">Balance in Hand</div>

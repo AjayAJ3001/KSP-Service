@@ -369,6 +369,7 @@ export interface Settlement {
   net_balance_to_driver?: number;
   driver_current_balance?: number;
   without_trip_advance?: number;
+  without_trip_given_by?: string | null;
   settlement_status: 'PENDING' | 'VERIFIED' | 'SETTLED';
   verified_by?: number;
   verified_at?: string;
@@ -547,6 +548,7 @@ export interface DriverAdvanceSummary {
   owner_advance_given?: number;
   trip_advance_given?: number;
   without_trip_advance_given?: number;
+  without_trip_given_by?: string | null;
   advance_count: number;
   total_trip_advance_used: number;
   trip_count: number;

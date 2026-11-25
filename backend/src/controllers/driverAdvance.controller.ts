@@ -665,6 +665,7 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
         s.id as settlement_id,
         s.settlement_status,
         CASE WHEN t.status NOT IN ('SETTLED', 'CANCELLED', 'DRAFT') THEN true ELSE false END as is_active_trip,
+        NULL::varchar as without_trip_giver_name,
         t.created_at as sort_time
       FROM trips t
       JOIN drivers d ON t.driver_id = d.id
@@ -726,19 +727,22 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
         NULL::integer as settlement_id,
         NULL::varchar as settlement_status,
         false as is_active_trip,
+        COALESCE(giver_u.name, cb_u.name, 'Manager') || CASE WHEN COALESCE(giver_u.role, cb_u.role) = 'ADMIN' THEN ' (Admin)' WHEN COALESCE(giver_u.role, cb_u.role) = 'OWNER' THEN ' (Owner)' ELSE ' (Manager)' END as without_trip_giver_name,
         da.created_at as sort_time
       FROM (
-        SELECT id, driver_id, vehicle_id, amount, advance_date, created_at, 'DA' as src
+        SELECT id, driver_id, vehicle_id, amount, advance_date, created_at, manager_id, created_by, 'DA' as src
         FROM driver_advances
         WHERE trip_id IS NULL
         UNION ALL
-        SELECT id, driver_id, vehicle_id, amount, advance_date, created_at, 'TA' as src
+        SELECT id, driver_id, vehicle_id, amount, advance_date, created_at, manager_id, created_by, 'TA' as src
         FROM truck_advances
         WHERE driver_id IS NOT NULL AND trip_id IS NULL
       ) da
       JOIN drivers d ON da.driver_id = d.id
       LEFT JOIN vehicles v ON da.vehicle_id = v.id
       LEFT JOIN owners o ON v.owner_id = o.id
+      LEFT JOIN users giver_u ON da.manager_id = giver_u.id
+      LEFT JOIN users cb_u ON da.created_by = cb_u.id
       LEFT JOIN LATERAL (
         SELECT t.* FROM trips t
         WHERE t.driver_id = da.driver_id AND t.status NOT IN ('CANCELLED', 'DRAFT')
@@ -798,6 +802,7 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
         NULL::integer as settlement_id,
         NULL::varchar as settlement_status,
         false as is_active_trip,
+        o.name || ' (Owner)' as without_trip_giver_name,
         oa.created_at as sort_time
       FROM owner_advances oa
       JOIN drivers d ON oa.driver_id = d.id
@@ -958,6 +963,7 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
       owner_advance_given:       Math.round(sorted.filter((r: any) => r.row_key?.startsWith('OWNER_DIRECT_')).reduce((s: number, r: any) => s + (parseFloat(r.total_advance_given) || 0), 0) * 100) / 100,
       trip_advance_given:        Math.round(sorted.filter((r: any) => r.row_key?.startsWith('TRIP_')).reduce((s: number, r: any) => s + (parseFloat(r.total_advance_given) || 0), 0) * 100) / 100,
       without_trip_advance_given:Math.round(sorted.filter((r: any) => r.row_key?.startsWith('DIRECT_') || r.row_key?.startsWith('OWNER_DIRECT_')).reduce((s: number, r: any) => s + (parseFloat(r.total_advance_given) || 0), 0) * 100) / 100,
+      without_trip_given_by:     [...new Set(sorted.filter((r: any) => (r.row_key?.startsWith('DIRECT_') || r.row_key?.startsWith('OWNER_DIRECT_')) && r.without_trip_giver_name).map((r: any) => r.without_trip_giver_name))].join(', ') || null,
       advance_count:             totalAdvCount,
       total_trip_advance_used:   Math.round(totalTripAdvUsed * 100) / 100,
       trip_count:                totalTripCount,
@@ -1390,12 +1396,14 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
          da.vehicle_id,
          'DIRECT_ADVANCE' as source_type,
          'MANAGER' as given_by_role,
-         u.name as given_by_name,
+         COALESCE(u.name, cbu.name) as given_by_name,
          da.created_at,
-         u.name as manager_name,
+         COALESCE(u.name, cbu.name) as manager_name,
+         COALESCE(u.role, cbu.role) as giver_user_role,
          NULL::varchar as owner_name
        FROM driver_advances da
        LEFT JOIN users u ON da.manager_id = u.id
+       LEFT JOIN users cbu ON da.created_by = cbu.id
        WHERE da.driver_id = $1 ${mgrDa}
 
        UNION ALL
@@ -1411,12 +1419,14 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
          ta.vehicle_id,
          'TRUCK_ADVANCE' as source_type,
          'MANAGER' as given_by_role,
-         u.name as given_by_name,
+         COALESCE(u.name, cbu.name) as given_by_name,
          ta.created_at,
-         u.name as manager_name,
+         COALESCE(u.name, cbu.name) as manager_name,
+         COALESCE(u.role, cbu.role) as giver_user_role,
          NULL::varchar as owner_name
        FROM truck_advances ta
        LEFT JOIN users u ON ta.manager_id = u.id
+       LEFT JOIN users cbu ON ta.created_by = cbu.id
        WHERE ta.driver_id = $1 ${mgrTa}
 
        UNION ALL
@@ -1435,6 +1445,7 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
          u.name as given_by_name,
          tr.created_at,
          u.name as manager_name,
+         u.role as giver_user_role,
          NULL::varchar as owner_name
        FROM trips tr
        LEFT JOIN users u ON tr.created_by = u.id
@@ -1461,6 +1472,7 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
           o.name as given_by_name,
           oa.created_at,
           NULL::varchar as manager_name,
+          'OWNER'::varchar as giver_user_role,
           o.name as owner_name
         FROM owner_advances oa
         LEFT JOIN owners o ON oa.owner_id = o.id
@@ -1610,7 +1622,9 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
 
   for (const adv of advancesRes.rows) {
     const isOwner = adv.given_by_role === 'OWNER' || adv.source_type === 'OWNER_ADVANCE';
-    const giverName = isOwner ? (adv.given_by_name || adv.owner_name || 'Owner') : (adv.manager_name || adv.given_by_name || 'Manager');
+    const userRoleUpper = String(adv.giver_user_role || '').toUpperCase();
+    const roleLabel = isOwner ? 'Owner' : userRoleUpper === 'ADMIN' ? 'Admin' : 'Manager';
+    const giverName = isOwner ? (adv.given_by_name || adv.owner_name || 'Owner') : (adv.manager_name || adv.given_by_name || roleLabel);
     const isWithoutTrip = !adv.trip_id && adv.source_type !== 'TRIP_ADVANCE';
     
     let forWhat = '';
@@ -1635,8 +1649,8 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
       owner_name: isOwner ? (adv.owner_name || adv.given_by_name || null) : (adv.vehicle_owner_name || null),
       party_name: adv.party_name || null,
       source_type: adv.source_type,
-      given_by: isOwner ? `Owner: ${giverName}` : `Manager: ${giverName}`,
-      given_by_role: isOwner ? 'Owner' : 'Manager',
+      given_by: `${roleLabel}: ${giverName}`,
+      given_by_role: roleLabel,
       given_by_name: giverName,
       given_for: forWhat,
       is_without_trip: isWithoutTrip,
@@ -1811,6 +1825,7 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
         // Advance breakdown by purpose
         trip_advance_total: tripAdvanceTotal,
         without_trip_advance_total: withoutTripAdvanceTotal,
+        without_trip_given_by: [...new Set(rawEvents.filter((e) => e.type === 'ADVANCE' && e.is_without_trip && e.given_by_name).map((e) => `${e.given_by_name} (${e.given_by_role})`))].join(', ') || null,
         truck_advance_total: truckAdvanceTotal,
       },
       advances: advancesRes.rows,

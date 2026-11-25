@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { CreditCard, History, Trash2, Download, Printer, Calendar, RefreshCw, Clock, FileSpreadsheet, Loader2, Share2 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { tripService, paymentService, partyService, vehicleService, routeService, ownerService } from '../services/adminService';
@@ -44,6 +45,7 @@ function getThisWeekRange() {
 export const PaymentsPage: React.FC = () => {
   const { user } = useAuth();
   const isOwnerUser = user?.role === 'OWNER';
+  const [searchParams] = useSearchParams();
   const [trips, setTrips] = useState<Trip[]>([]);
   const [parties, setParties] = useState<Party[]>([]);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
@@ -53,9 +55,9 @@ export const PaymentsPage: React.FC = () => {
   const [page, setPage] = useState(1);
 
   // Filters
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
+  const [fromDate, setFromDate] = useState(() => searchParams.get('from_date') || '');
+  const [toDate, setToDate] = useState(() => searchParams.get('to_date') || '');
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') || '');
   const [partyFilter, setPartyFilter] = useState('');
   const [ownerFilter, setOwnerFilter] = useState('');
   const [vehicleFilter, setVehicleFilter] = useState('');
@@ -1300,6 +1302,7 @@ export const PaymentsPage: React.FC = () => {
               }}
             >
               <option value="">All Payment Statuses</option>
+              <option value="PAYMENT_PENDING,PARTIALLY_PAID">Pending &amp; Partial Payments</option>
               <option value="PAYMENT_PENDING">Pending Payments</option>
               <option value="PARTIALLY_PAID">Partially Paid</option>
               <option value="SETTLED">Fully Settled</option>

@@ -33,7 +33,7 @@ import {
 import { mobileExpenseService, mobileSettlementService } from '../services/mobileService';
 import { Trip, DriverExpense, Settlement } from '../types';
 import { COLORS, SPACING, RADIUS, SHADOWS } from '../constants/theme';
-import { shareTripPdf, downloadTripPdf } from '../utils/pdfGenerator';
+import { shareTripPdf, downloadTripPdf, printTripPdf } from '../utils/pdfGenerator';
 import { PdfExportButtons } from '../components/PdfExportButtons';
 import { tripStartedByLabel } from '../utils/tripStartedBy';
 

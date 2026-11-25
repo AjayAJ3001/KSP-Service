@@ -239,7 +239,11 @@ const tripAdvancePaid = (
   const leftoverOnly = manager < 0.5 && leftoverUsed > 0.5 && ownerAdvance < 0.5;
   const less = leftoverOnly ? leftoverUsed : ownerApplied > 0.5 ? ownerApplied : 0;
   const stmt = tripStatementCalc(trip, advances, alloc, settlement);
-  const ownerLabel = stmt.ownName ? `Owner: ${stmt.ownName}` : undefined;
+  const ownerLabel = stmt.withoutTripGivenBy
+    ? `Given by: ${stmt.withoutTripGivenBy}`
+    : stmt.ownName
+      ? `Owner: ${stmt.ownName}`
+      : undefined;
 
   const chips: AdvancePaidChip[] = [];
   chips.push({
@@ -430,6 +434,23 @@ const numAmt = (val: unknown) => parseFloat(String(val ?? 0)) || 0;
 const tripStatementCalc = (trip: Trip, advances: DriverAdvance[] = [], alloc?: OwnerAlloc, settlement?: Settlement) => {
   const mgrName = managerNameForTrip(trip, advances);
   const ownName = ownerNameForDriver(trip, advances) || String((settlement as any)?.advance_owner_name || '').trim();
+  const withoutTripRowGivers = [
+    ...new Set(
+      advances
+        .filter((a) => a.is_without_trip || isOwnerAdvance(a) || a.trip_id == null)
+        .map((a) => {
+          if (isOwnerAdvance(a)) {
+            const n = String(a.given_by_name || a.given_by || '').replace(/^(Manager|Owner):\s*/i, '').trim();
+            return n ? `${n} (Owner)` : '';
+          }
+          const n = String(a.manager_name || a.given_by_name || a.given_by || '').replace(/^(Manager|Owner|Admin):\s*/i, '').trim();
+          const role = String(a.given_by_role || '').toUpperCase() === 'ADMIN' ? 'Admin' : 'Manager';
+          return n ? `${n} (${role})` : '';
+        })
+        .filter(Boolean)
+    ),
+  ].join(', ');
+  const withoutTripGivenBy = String((settlement as any)?.without_trip_given_by || withoutTripRowGivers || '').trim();
   const ownerAdvance = Math.round(
     numAmt(settlement?.owner_given)
     || numAmt(alloc?.owner_given)
@@ -480,6 +501,7 @@ const tripStatementCalc = (trip: Trip, advances: DriverAdvance[] = [], alloc?: O
     cashPaid,
     mgrName,
     ownName,
+    withoutTripGivenBy,
   };
 };
 
@@ -2056,6 +2078,9 @@ export const DriverBalanceMasterPage: React.FC = () => {
                               <div style={{ fontSize: 13, fontWeight: 800, color: '#1e40af' }}>{formatCurrency(d.total_advance_given || 0)}</div>
                               <div style={{ fontSize: 10, fontWeight: 700, color: '#1d4ed8' }}>With trip {formatCurrency(d.trip_advance_given || 0)}</div>
                               <div style={{ fontSize: 10, fontWeight: 700, color: '#c2410c' }}>Without trip {formatCurrency(d.without_trip_advance_given || 0)}</div>
+                              {d.without_trip_given_by && (
+                                <div style={{ fontSize: 9, fontWeight: 700, color: '#9a3412' }}>Given by: {d.without_trip_given_by}</div>
+                              )}
                             </div>
                             <div style={{ textAlign: 'right' }}>
                               {(() => {

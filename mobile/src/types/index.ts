@@ -203,6 +203,7 @@ export interface TripPayment {
   payment_status: 'PENDING' | 'PARTIAL' | 'RECEIVED';
   notes?: string;
   created_by?: number;
+  created_by_name?: string;
   created_at: string;
 }
 
@@ -238,6 +239,13 @@ export interface Trip {
   goodshed_loading_expense?: number;
   total_received?: number;
   balance_due?: number;
+  total_expenses?: number;
+  expense_items?: Array<{
+    id: number;
+    expense_type: string;
+    description?: string;
+    amount: number;
+  }>;
   created_at: string;
 }
 
@@ -271,6 +279,7 @@ export interface Settlement {
   net_balance_to_driver?: number;
   driver_current_balance?: number;
   without_trip_advance?: number;
+  without_trip_given_by?: string | null;
   settlement_status: 'PENDING' | 'VERIFIED' | 'SETTLED';
   trip_date?: string;
   lorry_number?: string;
@@ -371,6 +380,9 @@ export interface MobileDashboardData {
     driver_name: string;
     driver_mobile?: string;
     total_advance_given: number;
+    trip_advance_given?: number;
+    without_trip_advance_given?: number;
+    without_trip_given_by?: string | null;
     total_expenses: number;
     balance_in_manager_hand: number;
   }[];
@@ -487,10 +499,19 @@ export interface DriverAdvanceSummary {
   total_advance_given: number;
   advance_count: number;
   total_trip_advance_used: number;
+  trip_advance_given?: number;
+  without_trip_advance_given?: number;
+  without_trip_given_by?: string | null;
   trip_count: number;
   total_expenses_reported: number;
+  loading_expense?: number;
+  unloading_expense?: number;
+  bata_expense?: number;
+  cleaning_expense?: number;
+  other_expense?: number;
   remaining_advance_balance: number;
   balance_in_hand: number;
+  active_trip_id?: number;
   // Extended fields from summary query rows
   overall_balance_in_hand?: number;
   need_to_pay?: number;

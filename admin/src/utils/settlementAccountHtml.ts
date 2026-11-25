@@ -5,6 +5,7 @@ export type SettlementAccountCalc = {
   ownerAdvance: number;
   advanceGivenBy?: string;
   ownerName?: string;
+  withoutTripGivenBy?: string;
   withoutTrip: number;
   priorDeficit: number;
   effectiveAdvance: number;
@@ -133,7 +134,13 @@ export function settlementAccountStatementHtml(
     `<span style="color:#c2410c">${formatCurrency(c.withoutTrip)}</span>`,
     ' style="background:#fff7ed"'
   );
-  if (c.ownerName || c.ownerAdvance > 0) {
+  if (c.withoutTripGivenBy) {
+    html += row(
+      `· Given by: ${safe(c.withoutTripGivenBy)}`,
+      '',
+      ' style="background:#fff7ed;color:#c2410c;font-size:11px"'
+    );
+  } else if (c.ownerName || c.ownerAdvance > 0) {
     html += row(
       `· Given by: Owner${c.ownerName ? ` — ${safe(c.ownerName)}` : ''}`,
       '',

@@ -163,8 +163,14 @@ export const getTrips = asyncHandler(async (req: AuthRequest, res: Response): Pr
   }
 
   if (status) {
-    conditions.push(`t.status = $${paramIdx}`);
-    params.push(status);
+    const statuses = status.split(',').map((s) => s.trim()).filter(Boolean);
+    if (statuses.length > 1) {
+      conditions.push(`t.status = ANY($${paramIdx}::text[])`);
+      params.push(statuses);
+    } else {
+      conditions.push(`t.status = $${paramIdx}`);
+      params.push(statuses[0] || status);
+    }
     paramIdx++;
   } else {
     // By default, exclude DRAFT trips so unfinished drafts never show in official trips lists

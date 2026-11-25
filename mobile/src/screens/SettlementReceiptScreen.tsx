@@ -429,6 +429,7 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
             const leftoverUsed = Math.round(Number((settlement as any).owner_leftover_used || 0));
             const withoutTrip = Math.max(Math.round(Number((settlement as any).without_trip_advance || 0)), ownerAdvance);
             const ownerName = String((settlement as any).advance_owner_name || '').trim();
+            const withoutTripGivenBy = String((settlement as any).without_trip_given_by || '').trim();
             const mode = String(settlement.payment_mode || '').toUpperCase();
             const isCash = ['CASH', 'UPI', 'BANK_TRANSFER'].includes(mode);
             const laterAdj = paidAmount > 0 && !isCash;
@@ -450,10 +451,10 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
                   <Text style={[styles.finLabel, { color: '#c2410c' }]}>Advance given without trip</Text>
                   <Text style={[styles.finVal, { color: '#c2410c' }]}>{formatCurrency(withoutTrip)}</Text>
                 </View>
-                {!!(ownerName || ownerAdvance > 0) && (
+                {!!(withoutTripGivenBy || ownerName || ownerAdvance > 0) && (
                   <View style={[styles.finRow, { backgroundColor: '#fff7ed' }]}>
                     <Text style={[styles.finLabel, { color: '#c2410c' }]}>
-                      · Given by: Owner{ownerName ? ` — ${ownerName}` : ''}
+                      · Given by: {withoutTripGivenBy || `Owner${ownerName ? ` — ${ownerName}` : ''}`}
                     </Text>
                     <Text style={styles.finVal} />
                   </View>

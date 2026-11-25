@@ -237,6 +237,12 @@ export const DashboardPage: React.FC = () => {
           icon={<Navigation size={26} />}
           variant="warning"
           subtitle="Trips dispatched today"
+          onClick={() => {
+            const d = new Date();
+            const pad = (n: number) => String(n).padStart(2, '0');
+            const todayIso = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+            navigate(`/trips?from_date=${todayIso}&to_date=${todayIso}`);
+          }}
         />
         <StatCard
           title="Pending Payments"
@@ -244,6 +250,7 @@ export const DashboardPage: React.FC = () => {
           icon={<CreditCard size={26} />}
           variant="primary"
           subtitle="Awaiting party settlement"
+          onClick={() => navigate('/payments?status=PAYMENT_PENDING,PARTIALLY_PAID')}
         />
         <StatCard
           title="Settled Trips"
@@ -251,6 +258,7 @@ export const DashboardPage: React.FC = () => {
           icon={<FileCheck size={26} />}
           variant="success"
           subtitle="Fully settled operations"
+          onClick={() => navigate('/trips?status=SETTLED')}
         />
         <StatCard
           title="Pending Settlements"
@@ -258,6 +266,7 @@ export const DashboardPage: React.FC = () => {
           icon={<AlertTriangle size={26} />}
           variant="info"
           subtitle="Driver settlements pending"
+          onClick={() => navigate('/settlements?status=PENDING')}
         />
       </div>
 

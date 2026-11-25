@@ -210,6 +210,9 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
     setSelectedVehicle(item);
     setVehicleModalVisible(false);
     setError('');
+    if (advanceMode === 'WITHOUT_TRIP') {
+      return;
+    }
     const alerts = getVehicleComplianceAlerts(item);
     if (alerts.length > 0) {
       setComplianceModal({
@@ -333,7 +336,7 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
     }).start(() => setConfirmModalVisible(false));
   };
 
-  // Dispatch Confirmed Advance via API (Without Trip) — driver ledger, no truck required
+  // Dispatch Confirmed Advance via API (Without Trip) — driver ledger, optional truck
   const handleConfirmDispatch = async () => {
     if (!selectedDriver) return;
     const numAmount = parseFloat(amount);
@@ -344,6 +347,7 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
       setError('');
       const res = await mobileDriverAdvanceService.giveAdvance({
         driver_id: selectedDriver.id,
+        vehicle_id: selectedVehicle?.id,
         amount: numAmount,
         notes: notes.trim() || undefined,
       });
@@ -355,6 +359,8 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
       setCreatedAdvance({
         id: advData?.id,
         amount: numAmount,
+        vehicle_id: selectedVehicle?.id,
+        lorry_number: selectedVehicle?.lorry_number || advData?.lorry_number,
         driver_id: selectedDriver.id,
         driver_name: selectedDriver.name,
         remainingBalance: newRemaining,
@@ -624,7 +630,6 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
                 ]}
                 onPress={() => {
                   setAdvanceMode('WITHOUT_TRIP');
-                  setSelectedVehicle(null);
                   setVehicleModalVisible(false);
                   setError('');
                 }}
@@ -702,8 +707,71 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
                 </Text>
                 <ChevronDown size={18} color={COLORS.textLight} />
               </TouchableOpacity>
-              <Text style={{ fontSize: 11, color: COLORS.textMuted, marginTop: 3, marginBottom: 6, marginLeft: 2 }}>
-                Advance is given to the driver and recorded on their ledger. No truck is required.
+
+              <Text style={styles.fieldLabel}>Truck No. (Optional)</Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <TouchableOpacity
+                  style={[styles.dropdownBtn, { flex: 1 }, !selectedVehicle && styles.dropdownBtnPlaceholder]}
+                  onPress={() => {
+                    setVehicleSearch('');
+                    setVehicleModalVisible(true);
+                  }}
+                >
+                  <Truck size={18} color={selectedVehicle ? COLORS.primary : COLORS.textLight} />
+                  <Text style={[styles.dropdownText, !selectedVehicle && styles.dropdownPlaceholderText]}>
+                    {selectedVehicle
+                      ? `${selectedVehicle.lorry_number}${
+                          selectedVehicle.vehicle_type ? ` — ${selectedVehicle.vehicle_type}` : ''
+                        }`
+                      : 'Tap to select truck (optional)'}
+                  </Text>
+                  <ChevronDown size={18} color={COLORS.textLight} />
+                </TouchableOpacity>
+                {selectedVehicle ? (
+                  <TouchableOpacity
+                    onPress={() => setSelectedVehicle(null)}
+                    style={{
+                      width: 40,
+                      height: 44,
+                      borderRadius: RADIUS.md,
+                      borderWidth: 1,
+                      borderColor: COLORS.border,
+                      backgroundColor: '#fef2f2',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <X size={16} color="#dc2626" />
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+
+              {selectedVehicle && (
+                <View
+                  style={{
+                    marginTop: 8,
+                    backgroundColor: '#eff6ff',
+                    borderColor: '#bfdbfe',
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingVertical: 7,
+                    paddingHorizontal: 10,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#1e40af' }}>
+                    👤 Truck Owner:
+                  </Text>
+                  <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#1d4ed8' }}>
+                    {selectedVehicle.owner_name || 'Direct / Self'}
+                  </Text>
+                </View>
+              )}
+
+              <Text style={{ fontSize: 11, color: COLORS.textMuted, marginTop: 6, marginBottom: 6, marginLeft: 2 }}>
+                Advance is given to the driver and recorded on their ledger. Truck selection is optional.
               </Text>
             </>
           ) : (
@@ -913,7 +981,6 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
                 style={styles.switchModeBtn}
                 onPress={() => {
                   setAdvanceMode('WITHOUT_TRIP');
-                  setSelectedVehicle(null);
                   setVehicleModalVisible(false);
                   setError('');
                 }}
@@ -1009,6 +1076,16 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
                     {selectedDriver.mobile_number ? (
                       <Text style={styles.assetSubText}>• {selectedDriver.mobile_number}</Text>
                     ) : null}
+                  </View>
+                </View>
+              )}
+
+              {selectedVehicle && (
+                <View style={[styles.techSpecRow, { marginTop: 8 }]}>
+                  <Text style={styles.techSpecLabel}>TRUCK NO.</Text>
+                  <View style={styles.assetBadge}>
+                    <Truck size={14} color="#38bdf8" />
+                    <Text style={styles.assetBadgeText}>{selectedVehicle.lorry_number}</Text>
                   </View>
                 </View>
               )}
@@ -1240,7 +1317,7 @@ export const GiveTruckAdvanceScreen: React.FC<Props> = ({ navigation, route }) =
       {/* ========================================================================= */}
       {/* 3. VEHICLE PICKER MODAL                                                   */}
       {/* ========================================================================= */}
-      <Modal visible={vehicleModalVisible && advanceMode === 'WITH_TRIP'} animationType="slide" transparent onRequestClose={() => setVehicleModalVisible(false)}>
+      <Modal visible={vehicleModalVisible} animationType="slide" transparent onRequestClose={() => setVehicleModalVisible(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalContainer}>
             <View style={styles.modalHeader}>

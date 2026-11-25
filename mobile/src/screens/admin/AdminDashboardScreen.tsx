@@ -295,41 +295,74 @@ export const AdminDashboardScreen: React.FC<{ navigation: any }> = ({ navigation
 
       {/* ── Animated KPI Stats Grid ── */}
       <Animated.View style={[styles.kpiGrid, { opacity: kpiFade, transform: [{ scale: kpiScale }] }]}>
-        <View style={[styles.kpiCard, { borderLeftColor: '#f59e0b' }]}>
+        <TouchableOpacity
+          style={[styles.kpiCard, { borderLeftColor: '#f59e0b' }]}
+          activeOpacity={0.75}
+          onPress={() => {
+            const d = new Date();
+            const pad = (n: number) => String(n).padStart(2, '0');
+            const todayIso = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+            navigation.navigate('AdminTrips', { initialFromDate: todayIso, initialToDate: todayIso });
+          }}
+        >
           <View style={styles.kpiHeader}>
             <Text style={styles.kpiLabel}>Today's Trips</Text>
             <Navigation size={18} color="#f59e0b" />
           </View>
           <Text style={styles.kpiValue}>{stats?.trips_today || 0}</Text>
-          <Text style={styles.kpiSub}>Dispatched today</Text>
-        </View>
+          <View style={styles.kpiSubRow}>
+            <Text style={styles.kpiSub}>Dispatched today</Text>
+            <ChevronRight size={13} color={COLORS.textMuted} />
+          </View>
+        </TouchableOpacity>
 
-        <View style={[styles.kpiCard, { borderLeftColor: '#3b82f6' }]}>
+        <TouchableOpacity
+          style={[styles.kpiCard, { borderLeftColor: '#3b82f6' }]}
+          activeOpacity={0.75}
+          onPress={() => navigation.navigate('AdminPayments', { initialStatus: 'PENDING' })}
+        >
           <View style={styles.kpiHeader}>
             <Text style={styles.kpiLabel}>Pending Payments</Text>
             <CreditCard size={18} color="#3b82f6" />
           </View>
           <Text style={styles.kpiValue}>{stats?.pending_payments || 0}</Text>
-          <Text style={styles.kpiSub}>Awaiting settlement</Text>
-        </View>
+          <View style={styles.kpiSubRow}>
+            <Text style={styles.kpiSub}>Awaiting settlement</Text>
+            <ChevronRight size={13} color={COLORS.textMuted} />
+          </View>
+        </TouchableOpacity>
 
-        <View style={[styles.kpiCard, { borderLeftColor: '#10b981' }]}>
+        <TouchableOpacity
+          style={[styles.kpiCard, { borderLeftColor: '#10b981' }]}
+          activeOpacity={0.75}
+          onPress={() => navigation.navigate('AdminTrips', { initialStatus: 'SETTLED' })}
+        >
           <View style={styles.kpiHeader}>
             <Text style={styles.kpiLabel}>Settled Trips</Text>
             <FileCheck size={18} color="#10b981" />
           </View>
           <Text style={styles.kpiValue}>{stats?.settled_trips || 0}</Text>
-          <Text style={styles.kpiSub}>Fully completed</Text>
-        </View>
+          <View style={styles.kpiSubRow}>
+            <Text style={styles.kpiSub}>Fully completed</Text>
+            <ChevronRight size={13} color={COLORS.textMuted} />
+          </View>
+        </TouchableOpacity>
 
-        <View style={[styles.kpiCard, { borderLeftColor: '#ef4444' }]}>
+        <TouchableOpacity
+          style={[styles.kpiCard, { borderLeftColor: '#ef4444' }]}
+          activeOpacity={0.75}
+          onPress={() => navigation.navigate('AdminSettlements', { initialStatus: 'PENDING' })}
+        >
           <View style={styles.kpiHeader}>
             <Text style={styles.kpiLabel}>Pending Settlements</Text>
             <AlertTriangle size={18} color="#ef4444" />
           </View>
           <Text style={styles.kpiValue}>{stats?.pending_settlements || 0}</Text>
-          <Text style={styles.kpiSub}>Driver slips pending</Text>
-        </View>
+          <View style={styles.kpiSubRow}>
+            <Text style={styles.kpiSub}>Driver slips pending</Text>
+            <ChevronRight size={13} color={COLORS.textMuted} />
+          </View>
+        </TouchableOpacity>
       </Animated.View>
 
       {/* ── Animated Financial Card ── */}
@@ -1080,10 +1113,15 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: COLORS.text,
   },
+  kpiSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 2,
+  },
   kpiSub: {
     fontSize: 10,
     color: COLORS.textLight,
-    marginTop: 2,
   },
   financeCard: {
     backgroundColor: '#1e1b4b',

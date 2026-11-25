@@ -110,6 +110,7 @@ interface DriverBalanceRow {
   total_advance_given: number;
   trip_advance_given: number;
   without_trip_advance_given: number;
+  without_trip_given_by?: string;
   total_expenses_reported: number;
   loading_expense: number;
   unloading_expense: number;
@@ -237,6 +238,7 @@ export const AdminDriverBalanceMasterScreen: React.FC<{ navigation: any }> = ({ 
         total_advance_given: Math.max(0, parseFloat(String(r.total_advance_given || 0))),
         trip_advance_given: Math.max(0, parseFloat(String(r.trip_advance_given || 0))),
         without_trip_advance_given: Math.max(0, parseFloat(String(r.without_trip_advance_given || 0))),
+        without_trip_given_by: r.without_trip_given_by || undefined,
         total_expenses_reported: Math.max(0, parseFloat(String(r.total_expenses_reported || 0))),
         loading_expense: Math.max(0, parseFloat(String(r.loading_expense || 0))),
         unloading_expense: Math.max(0, parseFloat(String(r.unloading_expense || 0))),
@@ -647,6 +649,7 @@ export const AdminDriverBalanceMasterScreen: React.FC<{ navigation: any }> = ({ 
     const inHand = net < 0 ? Math.abs(net) : 0;
     const giver = String((s as any)?.advance_given_by_name || '').trim();
     const ownName = String((s as any)?.advance_owner_name || trip.owner_name || '').trim();
+    const withoutTripGivenBy = String((s as any)?.without_trip_given_by || '').trim();
     const statusLabel = settled
       ? (cashPaid > 0.5 ? 'Settled' : payMode === 'ADJUSTED_ADVANCE' ? 'Settled · Adjusted' : 'Settled')
       : needPay > 0.5
@@ -674,7 +677,7 @@ export const AdminDriverBalanceMasterScreen: React.FC<{ navigation: any }> = ({ 
           {trip.from_location || trip.to_location ? ` · ${trip.from_location || '—'} → ${trip.to_location || '—'}` : ''}
         </Text>
         {chip('With trip', manager, '#1d4ed8', '#eff6ff', giver ? `Admin: ${giver}` : undefined)}
-        {chip('Without trip', withoutTrip, '#c2410c', '#fff7ed', ownName ? `Owner: ${ownName}` : undefined)}
+        {chip('Without trip', withoutTrip, '#c2410c', '#fff7ed', withoutTripGivenBy ? `Given by: ${withoutTripGivenBy}` : ownName ? `Owner: ${ownName}` : undefined)}
         {cashPaid > 0.5 ? chip('Settlement paid', cashPaid, '#047857', '#ecfdf5') : null}
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 }}>
           <Text style={{ fontSize: 10, fontWeight: '700', color: '#b45309' }}>Expenses {formatCurrency(expenses)}</Text>
@@ -972,6 +975,11 @@ export const AdminDriverBalanceMasterScreen: React.FC<{ navigation: any }> = ({ 
                     <Text style={{ fontSize: 9, color: '#c2410c', fontWeight: '700', marginTop: 1 }}>
                       Without trip {formatCurrency(driver.without_trip_advance_given)}
                     </Text>
+                    {driver.without_trip_given_by ? (
+                      <Text style={{ fontSize: 8.5, color: '#9a3412', fontWeight: '600', marginTop: 1 }}>
+                        Given by: {driver.without_trip_given_by}
+                      </Text>
+                    ) : null}
                   </View>
                   <View style={styles.statDivider} />
                   <View style={styles.statItem}>

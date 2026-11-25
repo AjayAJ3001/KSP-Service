@@ -41,7 +41,8 @@ export const mobileLookupService = {
     return res.data;
   },
   getDrivers: async (): Promise<ApiResponse<{ items: Driver[] }>> => {
-    const res = await api.get('/drivers', { params: { limit: 100, status: 'ACTIVE' } });
+    // for_advance=true bypasses fleet-scoping for OWNER role so all active drivers are returned
+    const res = await api.get('/drivers', { params: { limit: 500, status: 'ACTIVE', for_advance: 'true' } });
     return res.data;
   },
   getParties: async (): Promise<ApiResponse<{ items: Party[] }>> => {
@@ -229,9 +230,10 @@ export const mobileSettlementService = {
 };
 
 export const mobileDriverAdvanceService = {
-  // Manager gives cash advance to a driver with no trip / truck required
+  // Manager / Admin / Owner gives cash advance to a driver (truck optional)
   giveAdvance: async (data: {
     driver_id: number;
+    vehicle_id?: number;
     amount: number;
     notes?: string;
     payment_mode?: string;
