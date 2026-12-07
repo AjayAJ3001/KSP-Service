@@ -11,6 +11,7 @@ import { DateField } from '../components/Common/DateField';
 import { useAuth } from '../context/AuthContext';
 import { PRINT_BRAND_CSS, printBrandLockup } from '../utils/printBrand';
 import { tripStartedByLabel } from '../utils/tripStartedBy';
+import { sumDriversInHand } from '../utils/settlementMoney';
 
 function downloadCSV(filename: string, headers: string[], rows: string[][]) {
   const escape = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
@@ -395,7 +396,8 @@ export const ReportsPage: React.FC = () => {
   const totalDriverExpenses = tripData.trips.reduce((sum, t) => sum + (Number(t.total_expenses) || 0), 0);
   const totalDriverAdvance = tripData.trips.reduce((sum, t) => sum + tripAdvanceGiven(t), 0);
   const totalNeedToPay = tripData.trips.reduce((sum, t) => sum + (Number(t.need_to_pay) || 0), 0);
-  const totalInHand = tripData.trips.reduce((sum, t) => sum + (Number(t.in_hand) || 0), 0);
+  // In hand carries into the next trip, so only each driver's latest trip counts toward the total.
+  const totalInHand = sumDriversInHand(tripData.trips, (t) => Number(t.in_hand) || 0);
 
   const handleExportExcel = () => {
     if (tripData.trips.length === 0) {

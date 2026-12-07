@@ -4,6 +4,7 @@ import { asyncHandler } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import { hasFleetWideAccess, isFleetScoped, isManagerRole, sqlIsCompanyOperator, sqlManagerVisibleTrip, sqlOwnerVehicleIn, sqlSelfOrCompany } from '../utils/ownerScope';
 import { getManagerWalletSnapshot } from '../utils/managerWallet';
+import { computeDriverLedgers } from '../utils/driverLedger';
 
 export const getDashboard = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const today = new Date().toISOString().split('T')[0];
@@ -152,9 +153,6 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
   const userId = req.user?.id;
   const managerOnly = !hasFleetWideAccess(req) && !isFleetScoped(req);
   const fleet = isFleetScoped(req);
-  const vids = req.user?.vehicleIds?.length ? req.user.vehicleIds : [0];
-  const oids = req.user?.ownerIds?.length ? req.user.ownerIds : [0];
-  const fleetParams = [userId, oids, vids];
   const tripCountSql = managerOnly
     ? `SELECT COUNT(*) as total FROM trips WHERE ${sqlManagerVisibleTrip('created_by', 'vehicle_id', '$1')} AND trip_date = $2`
     : fleet
@@ -207,7 +205,8 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
   const driverExists = managerOnly
     ? `AND EXISTS (SELECT 1 FROM manager_driver_advances mda WHERE mda.driver_id = d.id)`
     : '';
-  const balanceParams = managerOnly ? [userId] : fleet ? fleetParams : [userId];
+  // Must match the placeholders used above: driver login and owner use $1; admin/manager use none.
+  const balanceParams = managerOnly || fleet ? [userId] : [];
 
   const [todayTripsResult, balanceDueResult, recentTripsResult, wallet, driverBalancesResult] = await Promise.all([
     query(tripCountSql, tripCountParams),
@@ -366,20 +365,31 @@ export const getMobileDashboard = asyncHandler(async (req: AuthRequest, res: Res
          CASE WHEN (total_advance_given > 0 OR total_expenses > 0) THEN 0 ELSE 1 END,
          driver_name ASC`,
       balanceParams
-    ).catch(() => ({ rows: [] })),
+    ).catch((e: any) => {
+      console.error('Mobile dashboard driver balances query failed:', e?.message || e);
+      return { rows: [] };
+    }),
   ]);
 
-  const driverBalances = (driverBalancesResult.rows || []).map((r: any) => ({
-    driver_id: parseInt(r.driver_id),
-    driver_name: r.driver_name,
-    driver_mobile: r.driver_mobile,
-    total_advance_given: parseFloat(r.total_advance_given),
-    trip_advance_given: parseFloat(r.trip_advance_given || 0),
-    without_trip_advance_given: parseFloat(r.without_trip_advance_given || 0),
-    without_trip_given_by: r.without_trip_given_by || null,
-    total_expenses: parseFloat(r.total_expenses),
-    balance_in_manager_hand: parseFloat(r.balance_in_manager_hand),
-  }));
+  // The query above decides WHICH drivers this login sees; the money comes from the single driver ledger
+  // so the card shows the same balance as the Balance Master, Statement and Settlements pages.
+  const balanceRows = driverBalancesResult.rows || [];
+  const ledgers = await computeDriverLedgers({ query }, balanceRows.map((r: any) => Number(r.driver_id)));
+  const driverBalances = balanceRows.map((r: any) => {
+    const led = ledgers.get(Number(r.driver_id));
+    return {
+      driver_id: parseInt(r.driver_id),
+      driver_name: r.driver_name,
+      driver_mobile: r.driver_mobile,
+      total_advance_given: led ? led.advances : parseFloat(r.total_advance_given),
+      trip_advance_given: parseFloat(r.trip_advance_given || 0),
+      without_trip_advance_given: parseFloat(r.without_trip_advance_given || 0),
+      without_trip_given_by: r.without_trip_given_by || null,
+      total_expenses: led ? led.expenses : parseFloat(r.total_expenses),
+      total_settled_cash_paid: led ? led.cash : parseFloat(r.total_settled_cash_paid || 0),
+      balance_in_manager_hand: led ? led.balance : parseFloat(r.balance_in_manager_hand),
+    };
+  });
 
   res.json({
     success: true,

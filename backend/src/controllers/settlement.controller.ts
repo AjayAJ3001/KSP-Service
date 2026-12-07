@@ -4,170 +4,29 @@ import { AppError, asyncHandler } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import { applyOwnerScope, applyVehicleScope, assertOwnerOwner, assertOwnerVehicle, hasFleetWideAccess, isCompanyOperatorUserId, isFleetScoped, sqlManagerVisibleTrip } from '../utils/ownerScope';
 import { createAuditLog } from '../utils/auditLog';
+import { computeDriverLedgers, lockDriverMoney, recomputeDriverSettlements, tripLedgerView } from '../utils/driverLedger';
+import { assertCanManageTripMoney, parseAmount } from '../utils/tripAccess';
 
 /**
- * Auto-reconcile PENDING settlements for a driver when subsequent advances have covered the deficit.
- * If driver's total advances cover all trip expenses (net overall >= 0 or prior deficit is reduced),
- * pending settlements are marked SETTLED via ADJUSTED_ADVANCE with net_balance_to_driver = 0.
+ * Re-derive a driver's settlements from the driver ledger (see utils/driverLedger.ts).
+ * Kept under the old name so every existing caller now runs the single, correct calculation.
+ * With a client it runs inside the caller's transaction and errors propagate.
  */
 export const reconcileDriverPendingSettlements = async (
   driverId: number,
   clientOrPool?: any,
   userId?: number
 ): Promise<{ settledCount: number; adjustedCount: number }> => {
-  const db = clientOrPool || (await getClient());
-  const isDedicatedClient = !clientOrPool;
-
-  try {
-    if (isDedicatedClient) await db.query('BEGIN');
-
-    // 1. Get all PENDING settlements for this driver with positive deficit, oldest first
-    const pendingRes = await db.query(
-      `SELECT s.id, s.trip_id, s.total_expenses, s.advance_paid,
-              s.balance_to_driver, s.net_balance_to_driver, s.paid_amount, s.notes,
-              t.trip_date
-       FROM settlements s
-       JOIN trips t ON s.trip_id = t.id
-       WHERE t.driver_id = $1 
-         AND s.settlement_status = 'PENDING'
-         AND COALESCE(s.net_balance_to_driver, s.balance_to_driver, 0) > 0
-       ORDER BY t.trip_date ASC, t.id ASC, s.created_at ASC, s.id ASC FOR UPDATE`,
-      [driverId]
-    );
-
-    if (pendingRes.rows.length === 0) {
-      if (isDedicatedClient) await db.query('COMMIT');
-      return { settledCount: 0, adjustedCount: 0 };
+  if (clientOrPool) {
+    await recomputeDriverSettlements(driverId, clientOrPool, userId);
+  } else {
+    try {
+      await recomputeDriverSettlements(driverId, null, userId);
+    } catch (err) {
+      console.error('Error recomputing driver settlements:', err);
     }
-
-    // 2. Calculate driver's overall net balance across all advances, cash disbursements, and trip expenses
-    const overallRes = await db.query(
-      `SELECT
-         (
-           COALESCE((
-             SELECT SUM(da.amount) FROM driver_advances da
-             WHERE da.driver_id = $1
-               AND (da.trip_id IS NULL OR NOT EXISTS (SELECT 1 FROM truck_advances ta2 WHERE ta2.trip_id = da.trip_id))
-           ), 0) +
-           COALESCE((SELECT SUM(oa.amount) FROM owner_advances oa WHERE oa.driver_id = $1), 0) +
-           COALESCE((SELECT SUM(ta.amount) FROM truck_advances ta WHERE ta.driver_id = $1), 0) +
-           COALESCE((SELECT SUM(tr.advance_paid) FROM trips tr WHERE tr.driver_id = $1 AND tr.status NOT IN ('CANCELLED', 'DRAFT') AND NOT EXISTS (SELECT 1 FROM truck_advances ta WHERE ta.trip_id = tr.id) AND NOT EXISTS (SELECT 1 FROM driver_advances da3 WHERE da3.trip_id = tr.id)), 0) +
-           COALESCE((
-             SELECT SUM(dsp.amount)
-             FROM driver_settlement_payments dsp
-             JOIN settlements st ON dsp.settlement_id = st.id
-             JOIN trips tr ON st.trip_id = tr.id
-             WHERE tr.driver_id = $1 AND dsp.payment_mode IN ('CASH', 'UPI', 'BANK_TRANSFER')
-           ), 0)
-         ) -
-         COALESCE((
-           SELECT SUM(
-             COALESCE(st.total_expenses, (SELECT SUM(de.amount) FROM driver_expenses de WHERE de.trip_id = tr.id), 0)
-           )
-           FROM trips tr
-           LEFT JOIN settlements st ON st.trip_id = tr.id
-           WHERE tr.driver_id = $1 AND tr.status NOT IN ('CANCELLED', 'DRAFT')
-         ), 0) as net_overall
-      `,
-      [driverId]
-    );
-
-    const netOverall = parseFloat(overallRes.rows[0]?.net_overall || 0);
-
-    let totalPendingDeficit = 0;
-    for (const r of pendingRes.rows) {
-      totalPendingDeficit += Math.max(0, parseFloat(r.net_balance_to_driver ?? r.balance_to_driver ?? 0));
-    }
-
-    let availableAdvanceToApply = Math.max(0, Math.round(totalPendingDeficit + netOverall));
-
-    if (availableAdvanceToApply <= 0) {
-      if (isDedicatedClient) await db.query('COMMIT');
-      return { settledCount: 0, adjustedCount: 0 };
-    }
-
-    let settledCount = 0;
-    let adjustedCount = 0;
-
-    for (const row of pendingRes.rows) {
-      if (availableAdvanceToApply <= 0) break;
-
-      const owed = Math.max(0, Math.round(parseFloat(row.net_balance_to_driver ?? row.balance_to_driver ?? 0)));
-      if (owed <= 0) continue;
-
-      const settleAmt = Math.min(availableAdvanceToApply, owed);
-      const remainingOwed = owed - settleAmt;
-      const newPaidAmount = Math.round((parseFloat(row.paid_amount || 0) + settleAmt) * 100) / 100;
-      const isFullySettled = remainingOwed <= 0;
-      availableAdvanceToApply -= settleAmt;
-
-      const noteAddition = isFullySettled
-        ? `Fully settled via ₹${settleAmt.toLocaleString('en-IN')} advance adjustment (Driver surplus in hand: ₹${Math.max(0, Math.round(netOverall)).toLocaleString('en-IN')})`
-        : `Partially settled: ₹${settleAmt.toLocaleString('en-IN')} adjusted from driver advance (Remaining balance: ₹${remainingOwed.toLocaleString('en-IN')})`;
-
-      if (isFullySettled) {
-        await db.query(
-          `UPDATE settlements
-           SET settlement_status = 'SETTLED',
-               payment_mode = 'ADJUSTED_ADVANCE',
-               payment_date = CURRENT_DATE,
-               paid_amount = 0,
-               balance_to_driver = 0,
-               net_balance_to_driver = 0,
-               notes = CASE WHEN notes IS NULL OR notes = '' THEN $1::text ELSE notes || ' | ' || $1::text END,
-               settled_by = COALESCE($2, settled_by),
-               settled_at = NOW(),
-               updated_at = NOW()
-           WHERE id = $3`,
-          [noteAddition, userId || null, row.id]
-        );
-
-        await db.query(
-          `INSERT INTO driver_settlement_payments (settlement_id, trip_id, amount, payment_mode, payment_date, notes, created_by)
-           VALUES ($1, $2, $3, 'ADJUSTED_ADVANCE', CURRENT_DATE, $4, $5)`,
-          [row.id, row.trip_id, settleAmt, noteAddition, userId || null]
-        );
-
-        const tripFreightRes = await db.query(
-          `SELECT t.total_freight, COALESCE(SUM(tp.received_amount), 0) as total_received
-           FROM trips t
-           LEFT JOIN trip_payments tp ON tp.trip_id = t.id
-           WHERE t.id = $1
-           GROUP BY t.id, t.total_freight`,
-          [row.trip_id]
-        );
-        if (tripFreightRes.rows.length > 0) {
-          const fr = parseFloat(tripFreightRes.rows[0].total_freight || 0);
-          const recv = parseFloat(tripFreightRes.rows[0].total_received || 0);
-          if (recv >= fr) {
-            await db.query(`UPDATE trips SET status = 'SETTLED', updated_at = NOW() WHERE id = $1`, [row.trip_id]);
-          }
-        }
-
-        settledCount++;
-      } else {
-        await db.query(
-          `UPDATE settlements
-           SET balance_to_driver = $1,
-               net_balance_to_driver = $1,
-               notes = CASE WHEN notes IS NULL OR notes = '' THEN $2::text ELSE notes || ' | ' || $2::text END,
-               updated_at = NOW()
-           WHERE id = $3`,
-          [remainingOwed, noteAddition, row.id]
-        );
-        adjustedCount++;
-      }
-    }
-
-    if (isDedicatedClient) await db.query('COMMIT');
-    return { settledCount, adjustedCount };
-  } catch (err) {
-    if (isDedicatedClient) await db.query('ROLLBACK');
-    console.error('Error in reconcileDriverPendingSettlements:', err);
-    return { settledCount: 0, adjustedCount: 0 };
-  } finally {
-    if (isDedicatedClient) db.release();
   }
+  return { settledCount: 0, adjustedCount: 0 };
 };
 
 export const reconcileAllPendingSettlements = async (userId?: number): Promise<void> => {
@@ -225,7 +84,6 @@ export const attachAdvanceBreakdown = async (rows: any[]): Promise<any[]> => {
               + COALESCE((
                   SELECT SUM(da.amount) FROM driver_advances da
                   WHERE da.trip_id = t.id
-                    AND NOT EXISTS (SELECT 1 FROM truck_advances ta2 WHERE ta2.trip_id = t.id)
                 ), 0)
               + CASE
                   WHEN NOT EXISTS (SELECT 1 FROM truck_advances ta3 WHERE ta3.trip_id = t.id)
@@ -596,10 +454,30 @@ export const attachAdvanceBreakdown = async (rows: any[]): Promise<any[]> => {
     }
   }
 
+  // Money figures come from the single driver ledger so this list agrees with every other page.
+  const ledgers = await computeDriverLedgers({ query }, driverIds);
+
   return mapped.map((row) => {
     const givers = giversByTrip.get(Number(row.trip_id)) || [];
+    const dId = Number(row.driver_id || row.d_id);
+    const led = ledgers.get(dId);
+    const tripId = Number(row.trip_id || row.id);
+    const tl = led?.byTrip.get(tripId);
+    const money: Record<string, any> = {};
+    if (led) money.driver_current_balance = Math.round(led.balance);
+    const view = led ? tripLedgerView(led, tripId) : null;
+    if (view && tl) {
+      money.need_to_pay = view.need_to_pay;
+      money.in_hand = view.in_hand;
+      money.owner_balance = money.in_hand;
+      money.applied_to_prior = Math.round(tl.appliedToPrior);
+      money.received_from_later = Math.round(tl.adjustedFromAdvance + Math.max(0, tl.paidByCash));
+      money.effective_manager_advance = Math.max(0, Math.round(tl.advance - tl.appliedToPrior));
+      money.ledger = view.ledger;
+    }
     return {
       ...row,
+      ...money,
       advance_given_by: givers,
       advance_given_by_name: givers.map((g) => g.name).join(' + '),
       advance_given_by_role: givers[0]?.role || null,
@@ -726,12 +604,6 @@ export const getSettlements = asyncHandler(async (req: AuthRequest, res: Respons
 export const getSettlementByTripId = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { trip_id } = req.params;
 
-  // Reconcile pending settlements for this trip's driver first
-  const tripCheck = await query('SELECT driver_id FROM trips WHERE id = $1', [trip_id]);
-  if (tripCheck.rows.length > 0 && tripCheck.rows[0].driver_id) {
-    await reconcileDriverPendingSettlements(tripCheck.rows[0].driver_id, null, req.user?.id);
-  }
-
   const result = await query(
     `SELECT s.*, 
             t.trip_date,
@@ -796,11 +668,6 @@ export const getSettlementByTripId = asyncHandler(async (req: AuthRequest, res: 
 
 export const getSettlementById = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
-
-  const sCheck = await query('SELECT t.driver_id FROM settlements s JOIN trips t ON s.trip_id = t.id WHERE s.id = $1', [id]);
-  if (sCheck.rows.length > 0 && sCheck.rows[0].driver_id) {
-    await reconcileDriverPendingSettlements(sCheck.rows[0].driver_id, null, req.user?.id);
-  }
 
   const result = await query(
     `SELECT s.*, 
@@ -870,6 +737,8 @@ export const generateSettlement = asyncHandler(async (req: AuthRequest, res: Res
   const client = await getClient();
   try {
     await client.query('BEGIN');
+    const pre = await client.query('SELECT driver_id FROM trips WHERE id = $1', [trip_id]);
+    await lockDriverMoney(client, pre.rows[0]?.driver_id);
 
     // Get trip with expense totals
     const tripResult = await client.query(
@@ -904,167 +773,19 @@ export const generateSettlement = asyncHandler(async (req: AuthRequest, res: Res
     const existingSettlement = await client.query('SELECT id FROM settlements WHERE trip_id = $1', [trip_id]);
     if (existingSettlement.rows.length > 0) throw new AppError('Settlement already exists for this trip.', 409);
 
-    // Ensure table columns exist
-    await client.query(`
-      ALTER TABLE settlements 
-      ADD COLUMN IF NOT EXISTS previous_driver_balance DECIMAL(12,2) DEFAULT 0,
-      ADD COLUMN IF NOT EXISTS net_balance_to_driver DECIMAL(12,2) DEFAULT 0
-    `).catch(() => {});
-
-    // Calculate totals — backend is source of truth
     const expenseResult = await client.query(
       `SELECT COALESCE(SUM(amount), 0) as total FROM driver_expenses WHERE trip_id = $1`,
       [trip_id]
     );
-
     const total_expenses = Math.round(parseFloat(expenseResult.rows[0].total) || 0);
     const trip_advance_paid = Math.round(parseFloat(trip.advance_paid) || 0);
 
-    // === DRIVER ADVANCE CARRY-FORWARD BALANCE LOGIC ===
-    // Correct formula:
-    //   prior_balance = (prior truck advances to driver) + (prior direct driver advances)
-    //                 - (prior trip expenses)
-    //                 + (cash settlements admin paid driver for prior trips)
-    //
-    // This means:
-    //   - positive prior_balance → driver holds surplus advance in hand
-    //   - negative prior_balance → admin still owes driver money from prior trips
-    //     → this REDUCES the new trip's available advance
-    //
-    // Example: Trip1 advance=3000, expenses=4200, admin owes 1200 (unsettled PENDING)
-    //   prior truck advances = 3000, prior expenses = 4200, cash paid = 0
-    //   prior_balance = 3000 - 4200 + 0 = -1200
-    //   Trip2 advance = 5000, total_available = -1200 + 5000 = 3800
-    //   → Trip2 settlement uses only 3800 effectively (1200 offsets what was owed)
-    //
-    // Example: Trip1 settled via CASH 1200 paid to driver:
-    //   prior truck advances = 3000, prior expenses = 4200, cash paid = 1200
-    //   prior_balance = 3000 - 4200 + 1200 = 0
-    //   Trip2 advance = 5000, total_available = 0 + 5000 = 5000 ✅
-
-    const driverAdvanceStats = await client.query(
-      `SELECT
-         -- All advance money given to driver before this trip
-         COALESCE((
-           SELECT SUM(da.amount) FROM driver_advances da
-           WHERE da.driver_id = $1
-             AND (da.trip_id IS NULL OR da.trip_id != $2)
-             AND (da.trip_id IS NULL OR NOT EXISTS (SELECT 1 FROM truck_advances ta2 WHERE ta2.trip_id = da.trip_id))
-         ), 0) +
-         COALESCE((SELECT SUM(oa.amount) FROM owner_advances oa WHERE oa.driver_id = $1), 0) +
-         COALESCE((SELECT SUM(ta.amount) FROM truck_advances ta WHERE ta.driver_id = $1 AND (ta.trip_id IS NULL OR ta.trip_id != $2)), 0) +
-         COALESCE((SELECT SUM(t.advance_paid) FROM trips t WHERE t.driver_id = $1 AND t.id != $2 AND t.status NOT IN ('CANCELLED', 'DRAFT') AND NOT EXISTS (SELECT 1 FROM truck_advances ta WHERE ta.trip_id = t.id) AND NOT EXISTS (SELECT 1 FROM driver_advances da3 WHERE da3.trip_id = t.id)), 0)
-         as total_prior_advances,
-
-         -- All expenses incurred by driver across prior trips
-         COALESCE((
-           SELECT SUM(
-             COALESCE(s.total_expenses, (SELECT SUM(de.amount) FROM driver_expenses de WHERE de.trip_id = t.id), 0)
-           )
-           FROM trips t
-           LEFT JOIN settlements s ON s.trip_id = t.id
-           WHERE t.driver_id = $1 AND t.id != $2 AND t.status NOT IN ('CANCELLED', 'DRAFT')
-         ), 0) as total_prior_expenses,
-
-         -- Cash/UPI/bank payments admin actually paid driver for prior settlements
-         -- (ADJUSTED_ADVANCE payments have amount=0, so they don't affect this sum)
-         COALESCE((
-           SELECT SUM(dsp.amount)
-           FROM driver_settlement_payments dsp
-           JOIN settlements s ON dsp.settlement_id = s.id
-           JOIN trips t ON s.trip_id = t.id
-           WHERE t.driver_id = $1 AND t.id != $2
-         ), 0) as total_prior_cash_paid_to_driver
-      `,
-      [trip.driver_id, trip_id]
-    );
-
-    const total_prior_advances = parseFloat(driverAdvanceStats.rows[0]?.total_prior_advances || 0);
-    const total_prior_expenses_sum = parseFloat(driverAdvanceStats.rows[0]?.total_prior_expenses || 0);
-    const total_prior_cash_paid = parseFloat(driverAdvanceStats.rows[0]?.total_prior_cash_paid_to_driver || 0);
-
-    // Prior balance in driver hand before this trip (surplus advance held by driver >= 0):
-    // Prior deficit is tracked on prior trips or deducted via trip's prior_deficit_deduction.
-    const rawPriorDiff = total_prior_advances - total_prior_expenses_sum + total_prior_cash_paid;
-    const previous_driver_balance = Math.max(0, Math.round(rawPriorDiff));
-    const prior_deficit_deduction = Math.round(parseFloat(trip.prior_deficit_deduction) || 0);
-    const effective_trip_advance = Math.max(0, trip_advance_paid - prior_deficit_deduction);
-    const total_advance_available = effective_trip_advance + previous_driver_balance;
-
-    let balance_to_driver = 0;
-    let net_balance_to_driver = 0;
-    let auto_settle = false;
-
-    if (total_advance_available >= total_expenses) {
-      // Advance completely covers trip expenses
-      const remaining_advance_in_hand = Math.round(total_advance_available - total_expenses);
-      balance_to_driver = 0;
-      net_balance_to_driver = -remaining_advance_in_hand; // negative = surplus advance held by driver
-      auto_settle = true;
-    } else {
-      // Expenses exceed available advance; company owes driver the difference for this trip
-      const excess = Math.round(total_expenses - total_advance_available);
-      balance_to_driver = excess;
-      net_balance_to_driver = excess;
-      auto_settle = false;
-    }
-
-    const initialStatus = auto_settle ? 'SETTLED' : 'PENDING';
-    const initialMode = auto_settle ? 'ADJUSTED_ADVANCE' : null;
-    const initialPayDate = auto_settle ? (trip.trip_date || new Date().toISOString().split('T')[0]) : null;
-
-    // Build descriptive notes for the settlement
-    let initialNotes: string | null = null;
-    if (auto_settle) {
-      if (previous_driver_balance > 0) {
-        initialNotes = `Advance brought forward from prior trips: ₹${previous_driver_balance.toLocaleString('en-IN')}. Expenses ₹${total_expenses.toLocaleString('en-IN')} deducted from total available ₹${total_advance_available.toLocaleString('en-IN')}. Driver holds ₹${Math.abs(net_balance_to_driver).toLocaleString('en-IN')} advance in hand.`;
-      } else {
-        initialNotes = `Expenses ₹${total_expenses.toLocaleString('en-IN')} deducted from advance balance. Driver holds ₹${Math.abs(net_balance_to_driver).toLocaleString('en-IN')} advance in hand.`;
-      }
-    } else if (prior_deficit_deduction > 0) {
-      initialNotes = `Trip advance of ₹${trip_advance_paid.toLocaleString('en-IN')} was adjusted by ₹${prior_deficit_deduction.toLocaleString('en-IN')} to settle prior trip dues. Balance to pay for this trip: ₹${net_balance_to_driver.toLocaleString('en-IN')}`;
-    }
-
-    // Create settlement with carry-forward fields
-    const settlementResult = await client.query(
-      `INSERT INTO settlements (
-         trip_id, total_freight, total_expenses, advance_paid, prior_deficit_deduction, balance_to_driver,
-         previous_driver_balance, net_balance_to_driver, settlement_status,
-         payment_mode, payment_date, paid_amount, notes, settled_by, settled_at, created_by
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, ${auto_settle ? 'NOW()' : 'NULL'}, $15)
-       RETURNING *`,
-      [
-        trip_id,
-        Math.round(parseFloat(trip.total_freight) || 0),
-        total_expenses,
-        trip_advance_paid,
-        prior_deficit_deduction,
-        balance_to_driver,
-        previous_driver_balance,
-        net_balance_to_driver,
-        initialStatus,
-        initialMode,
-        initialPayDate,
-        0,
-        initialNotes,
-        auto_settle ? req.user?.id : null,
-        req.user?.id,
-      ]
-    );
-
-    // If auto-settled, also record in driver_settlement_payments for audit ledger
-    if (auto_settle) {
-      await client.query(
-        `INSERT INTO driver_settlement_payments (settlement_id, trip_id, amount, payment_mode, payment_date, notes, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [settlementResult.rows[0].id, trip_id, 0, 'ADJUSTED_ADVANCE', initialPayDate, initialNotes, req.user?.id]
-      );
-    }
-
-    // When settlement slip is generated, record trip advance in truck_advances so manager balance reflects it
+    // Make sure the trip advance exists as a truck_advances row (manager wallet + driver ledger read it there).
     if (trip_advance_paid > 0) {
-      const advCheck = await client.query('SELECT id FROM truck_advances WHERE trip_id = $1', [trip_id]);
+      const advCheck = await client.query(
+        'SELECT 1 FROM truck_advances WHERE trip_id = $1 UNION ALL SELECT 1 FROM driver_advances WHERE trip_id = $1 LIMIT 1',
+        [trip_id]
+      );
       if (advCheck.rows.length === 0) {
         await client.query(
           `INSERT INTO truck_advances (vehicle_id, driver_id, manager_id, amount, advance_date, notes, created_by, trip_id)
@@ -1074,7 +795,7 @@ export const generateSettlement = asyncHandler(async (req: AuthRequest, res: Res
             trip.driver_id,
             trip.created_by || req.user?.id,
             trip_advance_paid,
-            trip.created_at || new Date(),
+            trip.trip_date || new Date(),
             `Advance for Trip #${trip_id} (${trip.lorry_number || ''})`,
             req.user?.id,
             trip_id,
@@ -1083,24 +804,33 @@ export const generateSettlement = asyncHandler(async (req: AuthRequest, res: Res
       }
     }
 
-    // When settlement is generated, the trip is officially committed:
-    // Move from DRAFT → PAYMENT_PENDING (or SETTLED if fully paid + auto_settle)
-    const pmtSum = await client.query(
-      `SELECT COALESCE(SUM(received_amount), 0) as total_received FROM trip_payments WHERE trip_id = $1`,
+    // The trip is now committed: DRAFT → PAYMENT_PENDING. Its expenses count from here on.
+    await client.query(
+      `UPDATE trips SET status = CASE WHEN status = 'DRAFT' THEN 'PAYMENT_PENDING' ELSE status END, updated_at = NOW() WHERE id = $1`,
       [trip_id]
     );
-    const totalRecv = parseFloat(pmtSum.rows[0].total_received);
-    const totalFr = parseFloat(trip.total_freight);
-    if (totalRecv >= totalFr && auto_settle) {
-      await client.query(`UPDATE trips SET status = 'SETTLED', updated_at = NOW() WHERE id = $1`, [trip_id]);
-    } else {
-      // Ensure trip is at least PAYMENT_PENDING (activates it from DRAFT)
-      await client.query(
-        `UPDATE trips SET status = CASE WHEN status = 'DRAFT' THEN 'PAYMENT_PENDING' ELSE status END, updated_at = NOW() WHERE id = $1`,
-        [trip_id]
-      );
-    }
 
+    // Insert the slip; every money figure on it (carry-forward, owed / in hand, status) comes from the driver ledger.
+    const inserted = await client.query(
+      `INSERT INTO settlements (trip_id, total_freight, total_expenses, advance_paid, settlement_status, created_by)
+       VALUES ($1, $2, $3, $4, 'PENDING', $5) RETURNING id`,
+      [trip_id, Math.round(parseFloat(trip.total_freight) || 0), total_expenses, trip_advance_paid, req.user?.id]
+    );
+    await recomputeDriverSettlements(trip.driver_id, client, req.user?.id);
+
+    const settlementResult = await client.query('SELECT * FROM settlements WHERE id = $1', [inserted.rows[0].id]);
+    const sRow = settlementResult.rows[0];
+    const auto_settle = sRow.settlement_status === 'SETTLED';
+    const net_balance_to_driver = parseFloat(sRow.net_balance_to_driver || 0);
+    const balance_to_driver = auto_settle ? 0 : net_balance_to_driver; // still owed for this trip
+    const previous_driver_balance = parseFloat(sRow.previous_driver_balance || 0);
+    const priorDeduction = parseFloat(sRow.prior_deficit_deduction || 0);
+    const fmt = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
+    const initialNotes = auto_settle
+      ? `${previous_driver_balance > 0 ? `Advance brought forward from prior trips: ${fmt(previous_driver_balance)}. ` : ''}Expenses ${fmt(total_expenses)} covered by driver advance. Driver holds ${fmt(Math.abs(net_balance_to_driver))} in hand.`
+      : `${priorDeduction > 0 ? `${fmt(priorDeduction)} of this trip's advance cleared prior trip dues. ` : ''}Balance to pay driver for this trip: ${fmt(balance_to_driver)}.`;
+    await client.query('UPDATE settlements SET notes = $1 WHERE id = $2', [initialNotes, sRow.id]);
+    sRow.notes = initialNotes;
 
     const expensesResult = await client.query(
       `SELECT expense_type, description, amount FROM driver_expenses WHERE trip_id = $1 ORDER BY id ASC`,
@@ -1108,10 +838,6 @@ export const generateSettlement = asyncHandler(async (req: AuthRequest, res: Res
     );
 
     await client.query('COMMIT');
-
-    if (!auto_settle && trip.driver_id) {
-      await reconcileDriverPendingSettlements(trip.driver_id, null, req.user?.id);
-    }
 
     await createAuditLog(req.user?.id, 'GENERATE_SETTLEMENT', 'SETTLEMENTS', settlementResult.rows[0].id, {
       trip_id, balance_to_driver, previous_driver_balance, net_balance_to_driver, auto_settle,
@@ -1144,98 +870,129 @@ export const generateSettlement = asyncHandler(async (req: AuthRequest, res: Res
 });
 
 
+const CASH_MODES = ['CASH', 'UPI', 'BANK_TRANSFER'];
+
+const lockSettlement = async (client: any, id: any) => {
+  // Driver lock before the row lock, same order as every other money write (avoids deadlocks).
+  const pre = await client.query(`SELECT t.driver_id FROM settlements s JOIN trips t ON t.id = s.trip_id WHERE s.id = $1`, [id]);
+  if (!pre.rows.length) throw new AppError('Settlement not found.', 404);
+  await lockDriverMoney(client, pre.rows[0].driver_id);
+  const r = await client.query(
+    `SELECT s.*, t.driver_id, t.vehicle_id, t.created_by AS trip_created_by, t.status AS trip_status, v.owner_id
+     FROM settlements s
+     JOIN trips t ON t.id = s.trip_id
+     LEFT JOIN vehicles v ON v.id = t.vehicle_id
+     WHERE s.id = $1
+     FOR UPDATE OF s`,
+    [id]
+  );
+  if (!r.rows.length) throw new AppError('Settlement not found.', 404);
+  return r.rows[0];
+};
+const accessRow = (s: any) => ({ vehicle_id: s.vehicle_id, created_by: s.trip_created_by, owner_id: s.owner_id });
+const rupees = (n: number) => `₹${(Math.round(n * 100) / 100).toLocaleString('en-IN')}`;
+
 export const verifySettlement = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
-
-  const result = await query(
-    `UPDATE settlements SET settlement_status = 'VERIFIED', verified_by = $1, verified_at = NOW(), updated_at = NOW()
-     WHERE id = $2 RETURNING *`,
-    [req.user?.id, id]
-  );
-
-  if (result.rows.length === 0) throw new AppError('Settlement not found.', 404);
-
-  await createAuditLog(req.user?.id, 'VERIFY_SETTLEMENT', 'SETTLEMENTS', id);
-  res.json({ success: true, message: 'Settlement verified.', data: result.rows[0] });
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const s = await lockSettlement(client, id);
+    await assertCanManageTripMoney(req, accessRow(s));
+    if (s.settlement_status !== 'PENDING') {
+      throw new AppError(`Only a PENDING settlement can be verified (this one is ${s.settlement_status}).`, 409);
+    }
+    const result = await client.query(
+      `UPDATE settlements SET settlement_status = 'VERIFIED', verified_by = $1, verified_at = NOW(), updated_at = NOW()
+       WHERE id = $2 RETURNING *`,
+      [req.user?.id, id]
+    );
+    await client.query('COMMIT');
+    await createAuditLog(req.user?.id, 'VERIFY_SETTLEMENT', 'SETTLEMENTS', id);
+    res.json({ success: true, message: 'Settlement verified.', data: result.rows[0] });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 
+/**
+ * Record money paid to the driver for one trip settlement.
+ * Partial payments keep the remainder PENDING; paying more than is owed or paying a settled slip is refused.
+ * ADJUSTED_ADVANCE only succeeds when the driver's advance in hand really covers the dues.
+ */
 export const settlePayment = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
   const { payment_mode, payment_date, paid_amount, reference_no, notes } = req.body;
 
-  const mode = (payment_mode || 'CASH').toUpperCase();
-  if (!['CASH', 'UPI', 'BANK_TRANSFER', 'ADJUSTED_ADVANCE'].includes(mode)) {
+  const mode = String(payment_mode || 'CASH').toUpperCase();
+  if (![...CASH_MODES, 'ADJUSTED_ADVANCE'].includes(mode)) {
     throw new AppError('Payment mode must be CASH, UPI, BANK_TRANSFER, or ADJUSTED_ADVANCE.', 400);
   }
+  const requested = parseAmount(paid_amount, 'Paid amount');
 
   const client = await getClient();
   try {
     await client.query('BEGIN');
+    let s = await lockSettlement(client, id);
+    await assertCanManageTripMoney(req, accessRow(s));
 
-    const sResult = await client.query(`SELECT * FROM settlements WHERE id = $1 FOR UPDATE`, [id]);
-    if (sResult.rows.length === 0) throw new AppError('Settlement not found.', 404);
-    const settlement = sResult.rows[0];
-
-    const isAdjusted = mode === 'ADJUSTED_ADVANCE';
-    const effectivePaid = (paid_amount !== undefined && paid_amount !== null)
-      ? parseFloat(paid_amount)
-      : Math.max(0, parseFloat(settlement.net_balance_to_driver ?? settlement.balance_to_driver ?? 0));
-    const ledgerAmount = isAdjusted ? 0 : effectivePaid;
+    // Bring the slip up to date before judging what is owed.
+    await recomputeDriverSettlements(s.driver_id, client, req.user?.id);
+    s = await lockSettlement(client, id);
+    const owed = s.settlement_status === 'SETTLED' ? 0 : Math.max(0, parseFloat(s.net_balance_to_driver || 0));
+    if (s.settlement_status === 'SETTLED' || owed <= 0) {
+      if (mode === 'ADJUSTED_ADVANCE') {
+        // "Settle from advance": the ledger already covered this trip from the driver's advance.
+        await client.query('COMMIT');
+        res.json({ success: true, message: "This trip is already covered by the driver's advance. No cash payout needed.", data: s });
+        return;
+      }
+      throw new AppError('This settlement is already settled; nothing is owed to the driver.', 409);
+    }
 
     const payDate = payment_date || new Date().toISOString().split('T')[0];
-    const finalNotes = notes || (isAdjusted ? 'Trip expenses deducted from driver advance balance' : null);
+    if (mode === 'ADJUSTED_ADVANCE') {
+      throw new AppError(
+        `Driver has no advance left in hand to adjust; ${rupees(owed)} is still owed. Record a CASH / UPI / BANK_TRANSFER payment instead.`,
+        400
+      );
+    }
 
-    // Record into driver_settlement_payments table
+    const amount = requested ?? owed;
+    if (amount > owed + 0.005) {
+      throw new AppError(`Only ${rupees(owed)} is owed on this trip; you entered ${rupees(amount)}. Give any extra as a driver advance.`, 400);
+    }
+
     await client.query(
       `INSERT INTO driver_settlement_payments (settlement_id, trip_id, amount, payment_mode, payment_date, reference_no, notes, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [settlement.id, settlement.trip_id, ledgerAmount, mode, payDate, reference_no || null, finalNotes, req.user?.id]
+      [s.id, s.trip_id, amount, mode, payDate, reference_no || null, notes || null, req.user?.id]
     );
-
-    // Update settlement record
-    const updatedSettlement = await client.query(
-      `UPDATE settlements
-       SET settlement_status = 'SETTLED',
-           payment_mode = $1,
-           payment_date = $2,
-           paid_amount = $3,
-           net_balance_to_driver = 0,
-           reference_no = $4,
-           notes = $5,
-           settled_by = $6,
-           settled_at = NOW(),
-           updated_at = NOW()
-       WHERE id = $7
-       RETURNING *`,
-      [mode, payDate, effectivePaid, reference_no || null, finalNotes, req.user?.id, id]
+    await client.query(
+      `UPDATE settlements SET payment_mode = $1, payment_date = $2, reference_no = $3,
+              notes = COALESCE($4, notes), settled_by = $5, updated_at = NOW()
+       WHERE id = $6`,
+      [mode, payDate, reference_no || null, notes || null, req.user?.id, s.id]
     );
-
-    // If freight is also settled, update trip status to SETTLED
-    const pmtSum = await client.query(
-      `SELECT COALESCE(SUM(received_amount), 0) as total_received FROM trip_payments WHERE trip_id = $1`,
-      [settlement.trip_id]
-    );
-    const totalRecv = parseFloat(pmtSum.rows[0].total_received);
-    const totalFr = parseFloat(settlement.total_freight);
-    if (totalRecv >= totalFr) {
-      await client.query(`UPDATE trips SET status = 'SETTLED', updated_at = NOW() WHERE id = $1`, [settlement.trip_id]);
-    }
-
+    await recomputeDriverSettlements(s.driver_id, client, req.user?.id);
+    const updated = (await client.query('SELECT * FROM settlements WHERE id = $1', [s.id])).rows[0];
     await client.query('COMMIT');
 
     await createAuditLog(req.user?.id, 'SETTLE_DRIVER_PAYMENT', 'SETTLEMENTS', id, {
-      trip_id: settlement.trip_id,
-      payment_mode: mode,
-      amount: effectivePaid,
-      payment_date: payDate,
+      trip_id: s.trip_id, payment_mode: mode, amount, payment_date: payDate,
+      remaining_owed: updated.settlement_status === 'SETTLED' ? 0 : Math.max(0, parseFloat(updated.net_balance_to_driver || 0)),
     });
 
+    const remaining = updated.settlement_status === 'SETTLED' ? 0 : Math.max(0, parseFloat(updated.net_balance_to_driver || 0));
     res.json({
       success: true,
-      message: isAdjusted
-        ? 'Trip settlement marked settled via driver advance adjustment.'
-        : `Driver settlement of ₹${effectivePaid.toFixed(2)} recorded successfully via ${mode}.`,
-      data: updatedSettlement.rows[0],
+      message: remaining > 0
+        ? `Part payment of ${rupees(amount)} recorded via ${mode}. ${rupees(remaining)} is still to be paid to the driver.`
+        : `Driver settlement of ${rupees(amount)} recorded via ${mode}. Trip settled.`,
+      data: updated,
     });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -1245,129 +1002,65 @@ export const settlePayment = asyncHandler(async (req: AuthRequest, res: Response
   }
 });
 
+/**
+ * "Pay driver balance": one payment against everything the driver is owed.
+ * Recorded on the oldest unpaid trip; the ledger applies it oldest-first across trips.
+ */
 export const settleDriverBalance = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { driverId } = req.params;
   const { payment_mode, payment_date, paid_amount, reference_no, notes } = req.body;
 
-  const mode = (payment_mode || 'CASH').toUpperCase();
-  if (!['CASH', 'UPI', 'BANK_TRANSFER', 'ADJUSTED_ADVANCE'].includes(mode)) {
-    throw new AppError('Payment mode must be CASH, UPI, BANK_TRANSFER, or ADJUSTED_ADVANCE.', 400);
+  const mode = String(payment_mode || 'CASH').toUpperCase();
+  if (!CASH_MODES.includes(mode)) {
+    throw new AppError('Payment mode must be CASH, UPI or BANK_TRANSFER.', 400);
   }
+  const amount = parseAmount(paid_amount, 'Paid amount');
+  if (amount === null) throw new AppError('Paid amount is required.', 400);
 
   const client = await getClient();
   try {
     await client.query('BEGIN');
+    await lockDriverMoney(client, driverId);
+    const led = await recomputeDriverSettlements(driverId, client, req.user?.id);
+    const totalOwed = led?.owed || 0;
+    if (totalOwed <= 0) {
+      throw new AppError('Nothing is owed to this driver. To give the driver money, record a driver advance.', 409);
+    }
+    if (amount > totalOwed + 0.005) {
+      throw new AppError(`Only ${rupees(totalOwed)} is owed to this driver; you entered ${rupees(amount)}.`, 400);
+    }
 
-    // Find any PENDING settlement for this driver
-    let sResult = await client.query(
-      `SELECT s.* FROM settlements s
-       JOIN trips t ON s.trip_id = t.id
-       WHERE t.driver_id = $1 AND s.settlement_status = 'PENDING'
-       ORDER BY s.id DESC
-       LIMIT 1 FOR UPDATE`,
+    const target = await client.query(
+      `SELECT s.id FROM settlements s JOIN trips t ON t.id = s.trip_id
+       WHERE t.driver_id = $1 AND s.settlement_status <> 'SETTLED' AND COALESCE(s.net_balance_to_driver, 0) > 0
+       ORDER BY t.trip_date ASC, t.id ASC LIMIT 1`,
       [driverId]
     );
-
-    let settlementId: number | null = null;
-    let tripId: number | null = null;
-
-    if (sResult.rows.length > 0) {
-      settlementId = sResult.rows[0].id;
-      tripId = sResult.rows[0].trip_id;
-    } else {
-      // Find latest trip for this driver
-      const tripRes = await client.query(
-        `SELECT t.id, t.total_freight, t.advance_paid FROM trips t
-         WHERE t.driver_id = $1 AND t.status NOT IN ('CANCELLED', 'DRAFT')
-         ORDER BY t.id DESC LIMIT 1`,
-        [driverId]
-      );
-      if (tripRes.rows.length > 0) {
-        tripId = tripRes.rows[0].id;
-        const existS = await client.query(`SELECT id FROM settlements WHERE trip_id = $1`, [tripId]);
-        if (existS.rows.length > 0) {
-          settlementId = existS.rows[0].id;
-        } else {
-          const expRes = await client.query(
-            `SELECT COALESCE(SUM(amount), 0) as total FROM driver_expenses WHERE trip_id = $1`,
-            [tripId]
-          );
-          const total_expenses = parseFloat(expRes.rows[0].total);
-          const total_freight = parseFloat(tripRes.rows[0].total_freight);
-          const advance_paid = parseFloat(tripRes.rows[0].advance_paid);
-          const balance_to_driver = total_expenses - advance_paid;
-
-          const newS = await client.query(
-            `INSERT INTO settlements (trip_id, total_freight, total_expenses, advance_paid, balance_to_driver, settlement_status, created_by)
-             VALUES ($1, $2, $3, $4, $5, 'PENDING', $6)
-             RETURNING id`,
-            [tripId, total_freight, total_expenses, advance_paid, balance_to_driver, req.user?.id]
-          );
-          settlementId = newS.rows[0].id;
-        }
-      }
-    }
-
-    if (!settlementId || !tripId) {
-      const anyS = await client.query(
-        `SELECT s.id, s.trip_id FROM settlements s
-         JOIN trips t ON s.trip_id = t.id
-         WHERE t.driver_id = $1
-         ORDER BY s.id DESC LIMIT 1`,
-        [driverId]
-      );
-      if (anyS.rows.length > 0) {
-        settlementId = anyS.rows[0].id;
-        tripId = anyS.rows[0].trip_id;
-      } else {
-        throw new AppError('No trip or settlement found for this driver to record balance payment.', 404);
-      }
-    }
-
-    const amount = (paid_amount !== undefined && paid_amount !== null)
-      ? parseFloat(paid_amount)
-      : 0;
+    if (!target.rows.length) throw new AppError('No unpaid trip settlement found for this driver.', 404);
+    const s = await lockSettlement(client, target.rows[0].id);
+    await assertCanManageTripMoney(req, accessRow(s));
 
     const payDate = payment_date || new Date().toISOString().split('T')[0];
-    const finalNotes = notes || 'Balance payment to driver settled by manager';
-
-    // Record into driver_settlement_payments table
     await client.query(
       `INSERT INTO driver_settlement_payments (settlement_id, trip_id, amount, payment_mode, payment_date, reference_no, notes, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [settlementId, tripId, amount, mode, payDate, reference_no || null, finalNotes, req.user?.id]
+      [s.id, s.trip_id, amount, mode, payDate, reference_no || null, notes || 'Balance payment to driver', req.user?.id]
     );
-
-    // Update settlement record to SETTLED
-    await client.query(
-      `UPDATE settlements
-       SET settlement_status = 'SETTLED',
-           payment_mode = $1,
-           payment_date = $2,
-           paid_amount = COALESCE(paid_amount, 0) + $3,
-           reference_no = $4,
-           notes = $5,
-           settled_by = $6,
-           settled_at = NOW(),
-           updated_at = NOW()
-       WHERE id = $7`,
-      [mode, payDate, amount, reference_no || null, finalNotes, req.user?.id, settlementId]
-    );
-
+    const after = await recomputeDriverSettlements(driverId, client, req.user?.id);
     await client.query('COMMIT');
 
-    await createAuditLog(req.user?.id, 'SETTLE_DRIVER_PAYMENT', 'SETTLEMENTS', String(settlementId), {
-      trip_id: tripId,
-      driver_id: driverId,
-      payment_mode: mode,
-      amount,
-      payment_date: payDate,
+    await createAuditLog(req.user?.id, 'SETTLE_DRIVER_PAYMENT', 'SETTLEMENTS', String(s.id), {
+      trip_id: s.trip_id, driver_id: driverId, payment_mode: mode, amount, payment_date: payDate,
+      remaining_owed: after?.owed || 0,
     });
 
+    const remaining = after?.owed || 0;
     res.json({
       success: true,
-      message: `Balance of ₹${amount.toLocaleString('en-IN')} successfully settled with driver.`,
-      data: { settlement_id: settlementId, amount, status: 'SETTLED' }
+      message: remaining > 0
+        ? `${rupees(amount)} paid to driver. ${rupees(remaining)} is still owed.`
+        : `Balance of ${rupees(amount)} paid. Driver is fully settled.`,
+      data: { settlement_id: s.id, amount, status: remaining > 0 ? 'PENDING' : 'SETTLED', remaining_owed: remaining },
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -1398,45 +1091,32 @@ export const deleteSettlementPayment = asyncHandler(async (req: AuthRequest, res
     const pmt = await client.query('SELECT * FROM driver_settlement_payments WHERE id = $1', [paymentId]);
     if (pmt.rows.length === 0) throw new AppError('Payment not found.', 404);
     const payment = pmt.rows[0];
-
-    await client.query('DELETE FROM driver_settlement_payments WHERE id = $1', [paymentId]);
-
-    // Check remaining payments
-    const rem = await client.query(
-      'SELECT * FROM driver_settlement_payments WHERE settlement_id = $1 ORDER BY created_at DESC',
-      [payment.settlement_id]
-    );
-    if (rem.rows.length === 0) {
-      await client.query(
-        `UPDATE settlements
-         SET settlement_status = 'PENDING',
-             payment_mode = NULL,
-             payment_date = NULL,
-             paid_amount = NULL,
-             reference_no = NULL,
-             notes = NULL,
-             settled_by = NULL,
-             settled_at = NULL,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [payment.settlement_id]
-      );
-    } else {
-      const latest = rem.rows[0];
-      await client.query(
-        `UPDATE settlements
-         SET payment_mode = $1,
-             payment_date = $2,
-             paid_amount = $3,
-             reference_no = $4,
-             notes = $5,
-             updated_at = NOW()
-         WHERE id = $6`,
-        [latest.payment_mode, latest.payment_date, latest.amount, latest.reference_no, latest.notes, payment.settlement_id]
-      );
+    const s = await lockSettlement(client, payment.settlement_id);
+    await assertCanManageTripMoney(req, accessRow(s));
+    if (payment.payment_mode === 'ADJUSTED_ADVANCE') {
+      throw new AppError('This row only records an advance adjustment. Delete or change the advance itself instead.', 400);
     }
 
+    await client.query('DELETE FROM driver_settlement_payments WHERE id = $1', [paymentId]);
+    const latest = await client.query(
+      `SELECT * FROM driver_settlement_payments
+       WHERE settlement_id = $1 AND payment_mode <> 'ADJUSTED_ADVANCE'
+       ORDER BY created_at DESC LIMIT 1`,
+      [payment.settlement_id]
+    );
+    const l = latest.rows[0];
+    await client.query(
+      `UPDATE settlements SET payment_mode = $1, payment_date = $2, reference_no = $3,
+              paid_amount = (SELECT COALESCE(SUM(amount), 0) FROM driver_settlement_payments
+                             WHERE settlement_id = $4 AND payment_mode <> 'ADJUSTED_ADVANCE'),
+              updated_at = NOW()
+       WHERE id = $4`,
+      [l?.payment_mode || null, l?.payment_date || null, l?.reference_no || null, payment.settlement_id]
+    );
+    // Reopens the slip (and any trip it had cleared) when the money is no longer there.
+    await recomputeDriverSettlements(s.driver_id, client, req.user?.id);
     await client.query('COMMIT');
+    await createAuditLog(req.user?.id, 'DELETE_SETTLEMENT_PAYMENT', 'SETTLEMENTS', String(payment.settlement_id), payment);
     res.json({ success: true, message: 'Settlement payment receipt deleted.' });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -1448,11 +1128,27 @@ export const deleteSettlementPayment = asyncHandler(async (req: AuthRequest, res
 
 export const deleteSettlement = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
-  const existing = await query('SELECT id, trip_id FROM settlements WHERE id = $1', [id]);
-  if (existing.rows.length === 0) throw new AppError('Settlement not found.', 404);
-
-  await query('DELETE FROM settlements WHERE id = $1', [id]);
-  await createAuditLog(req.user?.id, 'DELETE_SETTLEMENT', 'SETTLEMENTS', id, existing.rows[0]);
-  res.json({ success: true, message: 'Settlement deleted successfully.' });
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const s = await lockSettlement(client, id);
+    await assertCanManageTripMoney(req, accessRow(s));
+    const cash = await client.query(
+      `SELECT COUNT(*)::int AS n FROM driver_settlement_payments WHERE settlement_id = $1 AND payment_mode <> 'ADJUSTED_ADVANCE'`,
+      [id]
+    );
+    if (cash.rows[0].n > 0) {
+      throw new AppError('Money was already paid on this settlement. Delete those payments first.', 409);
+    }
+    await client.query('DELETE FROM settlements WHERE id = $1', [id]);
+    await recomputeDriverSettlements(s.driver_id, client, req.user?.id);
+    await client.query('COMMIT');
+    await createAuditLog(req.user?.id, 'DELETE_SETTLEMENT', 'SETTLEMENTS', id, { id: s.id, trip_id: s.trip_id });
+    res.json({ success: true, message: 'Settlement deleted successfully.' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 });
-

@@ -1249,7 +1249,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
                       {d.driver_balance_in_hand !== undefined && (
                         <View style={{ backgroundColor: Number(d.driver_balance_in_hand) < 0 ? '#fef2f2' : '#ecfdf5', borderWidth: 1, borderColor: Number(d.driver_balance_in_hand) < 0 ? '#fca5a5' : '#a7f3d0', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
                           <Text style={{ fontSize: 9, fontWeight: '700', color: Number(d.driver_balance_in_hand) < 0 ? '#dc2626' : '#047857' }}>
-                            In Hand: ₹{parseFloat(String(d.driver_balance_in_hand)).toLocaleString('en-IN')}
+                            {Number(d.driver_balance_in_hand) < 0 ? 'Need to Pay' : 'In Hand'}: ₹{Math.abs(Math.round(parseFloat(String(d.driver_balance_in_hand)) || 0)).toLocaleString('en-IN')}
                           </Text>
                         </View>
                       )}

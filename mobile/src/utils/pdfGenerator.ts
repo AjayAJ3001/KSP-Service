@@ -9,6 +9,7 @@ import { tripStartedByLabel } from './tripStartedBy';
 import { PRINT_BRAND_CSS, printBrandLockup } from './pdfBrand';
 import { buildDriverTripStories, getSettlementBreakdown, storyCashSettlements } from './driverTripStories';
 import { normalizeExpenseItems, settlementExpenseBreakdown } from './expenseBreakdown';
+import { ledgerOf, sumDriversInHand } from './settlementMoney';
 import {
   SETTLEMENT_ACCOUNT_CSS,
   settlementExpenseTableHtml,
@@ -21,12 +22,14 @@ export const generateSettlementHtml = (trip: Trip, settlement: Settlement) => {
     return `Rs. ${Math.round(num).toLocaleString('en-IN')}`;
   };
 
-  const totalExpenses = Math.round(parseFloat(String(settlement.total_expenses || 0)));
+  // Backend driver ledger for this trip (same figures as every other screen); old servers fall back to the stored row.
+  const L = ledgerOf(settlement);
+  const totalExpenses = L ? L.expenses : Math.round(parseFloat(String(settlement.total_expenses || 0)));
   const advancePaid = Math.round(parseFloat(String(settlement.advance_paid || 0)));
   const initialTripAdvance = Math.round(parseFloat(String(settlement.initial_trip_advance || 0)));
   const additionalAdvance = Math.round(parseFloat(String(settlement.additional_advance_paid || 0))) || (initialTripAdvance > 0 ? Math.max(0, advancePaid - initialTripAdvance) : 0);
-  const priorDeficitDeduction = Math.round(parseFloat(String(settlement.prior_deficit_deduction || 0)));
-  const effectiveAdvance = Math.max(0, advancePaid - priorDeficitDeduction);
+  const priorDeficitDeduction = L ? L.applied_to_prior : Math.round(parseFloat(String(settlement.prior_deficit_deduction || 0)));
+  const effectiveAdvance = L ? L.effective_advance : Math.max(0, advancePaid - priorDeficitDeduction);
   const prevDriverBalance = Math.max(0, Math.round(parseFloat(String(settlement.previous_driver_balance || 0))));
   const totalAdvanceAvailable = effectiveAdvance + prevDriverBalance;
 
@@ -35,10 +38,11 @@ export const generateSettlementHtml = (trip: Trip, settlement: Settlement) => {
   const initialSurplus = Math.max(0, totalAdvanceAvailable - totalExpenses);
 
   // Subsequent advance adjustments or cash settlements:
-  const paidAmount = Math.round(parseFloat(String(settlement.paid_amount || 0)));
+  const paidAmount = L ? L.cash_paid : Math.round(parseFloat(String(settlement.paid_amount || 0)));
+  const adjustedLater = L ? L.adjusted_later : 0;
 
   // Net payable remaining for this trip:
-  const payableToDriver = settlement.net_balance_to_driver !== undefined && settlement.net_balance_to_driver !== null
+  const payableToDriver = L ? L.need_to_pay : settlement.net_balance_to_driver !== undefined && settlement.net_balance_to_driver !== null
     ? Math.max(0, Math.round(parseFloat(String(settlement.net_balance_to_driver))))
     : Math.max(0, initialDeficit - paidAmount);
 
@@ -48,26 +52,26 @@ export const generateSettlementHtml = (trip: Trip, settlement: Settlement) => {
   const payDate = settlement.payment_date ? formatDateDMY(settlement.payment_date) : '';
 
   const expenseBreak = settlementExpenseBreakdown(settlement);
-  const tripAdvance = Math.round(Number((settlement as any).manager_advance ?? initialTripAdvance ?? 0));
+  const tripAdvance = L ? L.trip_advance : Math.round(Number((settlement as any).manager_advance ?? initialTripAdvance ?? 0));
   const ownerAdvance = Math.round(Number((settlement as any).owner_given || 0));
-  const ownerApplied = Math.round(Number((settlement as any).owner_applied || 0));
-  const leftoverRaw = Math.round(Number((settlement as any).owner_leftover_used || 0));
+  const ownerApplied = L ? 0 : Math.round(Number((settlement as any).owner_applied || 0));
+  const leftoverRaw = L ? 0 : Math.round(Number((settlement as any).owner_leftover_used || 0));
   const ownerName = String((settlement as any).advance_owner_name || '').trim();
   const givenBy = String((settlement as any).advance_given_by_name || '').trim();
   const settledBy = String(settlement.settled_by_name || '').trim();
   const mode = String(settlement.payment_mode || '').toUpperCase();
-  const isCash = ['CASH', 'UPI', 'BANK_TRANSFER'].includes(mode);
-  const laterAdj = paidAmount > 0 && !isCash;
-  const withoutTrip = Math.max(0, Math.round(Number((settlement as any).without_trip_advance || 0)), ownerAdvance);
+  const isCash = L ? L.cash_paid > 0 : ['CASH', 'UPI', 'BANK_TRANSFER'].includes(mode);
+  const laterAdj = L ? adjustedLater > 0 : paidAmount > 0 && !isCash;
+  const withoutTrip = L ? L.carried_in : Math.max(0, Math.round(Number((settlement as any).without_trip_advance || 0)), ownerAdvance);
   const leftoverUsed = leftoverRaw > 0 && (leftoverRaw === ownerAdvance || leftoverRaw === withoutTrip) ? 0 : leftoverRaw;
   const withTrip = tripAdvance;
   const pool = withTrip + withoutTrip + leftoverUsed;
-  const laterIsDuplicate = laterAdj && (
+  const laterIsDuplicate = !L && laterAdj && (
     Math.abs(paidAmount - ownerApplied) < 1
     || Math.abs(paidAmount - leftoverUsed) < 1
   );
-  const statementNeed = Math.max(0, totalExpenses - pool - (isCash ? paidAmount : 0));
-  const statementInHand = Math.max(0, pool - totalExpenses);
+  const statementNeed = L ? L.need_to_pay : Math.max(0, totalExpenses - pool - (isCash ? paidAmount : 0));
+  const statementInHand = L ? L.in_hand_after : Math.max(0, pool - totalExpenses);
 
   return `<!DOCTYPE html>
 <html>
@@ -353,12 +357,13 @@ export const generateSettlementHtml = (trip: Trip, settlement: Settlement) => {
       advanceGivenBy: givenBy,
       ownerName,
       withoutTrip,
+      withoutTripLabel: L ? 'Balance in hand before this trip (incl. advance without trip):' : undefined,
       priorDeficit: priorDeficitDeduction,
       effectiveAdvance,
       ownerApplied: leftoverUsed > 0 ? 0 : ownerApplied,
       leftoverUsed,
       laterAdvanceAdjusted: laterAdj && !laterIsDuplicate,
-      laterPaid: paidAmount,
+      laterPaid: L ? adjustedLater : paidAmount,
       paidAmount,
       isCashDisbursement: isCash,
       mode,
@@ -369,17 +374,17 @@ export const generateSettlementHtml = (trip: Trip, settlement: Settlement) => {
 
     ${priorDeficitDeduction > 0 ? `
     <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; padding: 9px 12px; margin-bottom: 14px; font-size: 11px; color: #92400e; line-height: 1.45;">
-      <strong>⚠ Advance Adjustment Notice:</strong> This trip's advance of ${formatCurrency(Number((settlement as any).manager_advance ?? initialTripAdvance ?? advancePaid))} was applied to prior trip dues (${formatCurrency(priorDeficitDeduction)}). Effective advance for this trip is ${formatCurrency(effectiveAdvance)}. This trip's expenses of ${formatCurrency(totalExpenses)} are payable to the driver.
+      <strong>⚠ Advance Adjustment Notice:</strong> This trip's advance of ${formatCurrency(Number((settlement as any).manager_advance ?? initialTripAdvance ?? advancePaid))} was applied to prior trip dues (${formatCurrency(priorDeficitDeduction)}). Effective advance for this trip is ${formatCurrency(effectiveAdvance)}.
     </div>
     ` : ''}
 
-    ${paidAmount > 0 && !['CASH', 'UPI', 'BANK_TRANSFER'].includes(String(settlement.payment_mode || '').toUpperCase()) ? `
+    ${(L ? adjustedLater > 0 : paidAmount > 0 && !['CASH', 'UPI', 'BANK_TRANSFER'].includes(String(settlement.payment_mode || '').toUpperCase())) ? `
     <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; padding: 9px 12px; margin-bottom: 14px; font-size: 11px; color: #92400e; line-height: 1.45;">
-      <strong>✔ Later Trip Advance Adjustment:</strong> <strong>${formatCurrency(paidAmount)}</strong> from a later trip advance was applied to this trip's pending dues.
+      <strong>✔ Later Trip Advance Adjustment:</strong> <strong>${formatCurrency(L ? adjustedLater : paidAmount)}</strong> from a later trip advance was applied to this trip's pending dues.
     </div>
     ` : ''}
 
-    ${['CASH', 'UPI', 'BANK_TRANSFER'].includes(String(settlement.payment_mode || '').toUpperCase()) && paidAmount > 0 ? `
+    ${(L ? paidAmount > 0 : ['CASH', 'UPI', 'BANK_TRANSFER'].includes(String(settlement.payment_mode || '').toUpperCase()) && paidAmount > 0) ? `
     <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 4px; padding: 9px 12px; margin-bottom: 14px; font-size: 11px; color: #166534; line-height: 1.45;">
       <strong>✔ Payment Recorded:</strong> <strong>${formatCurrency(paidAmount)}</strong> paid to driver via ${settlement.payment_mode}. Remaining balance payable to driver: <strong>${formatCurrency(payableToDriver)}</strong>.
     </div>
@@ -389,7 +394,7 @@ export const generateSettlementHtml = (trip: Trip, settlement: Settlement) => {
       <div class="discharge-box">
         <div class="discharge-title">✔ OFFICIAL DISBURSEMENT RECEIPT</div>
         <div style="line-height: 1.6;">
-          Paid Amount: <strong>${formatCurrency(settlement.paid_amount || settlement.balance_to_driver)}</strong> via <strong>${settlement.payment_mode}</strong>
+          Paid Amount: <strong>${formatCurrency(L ? (paidAmount || adjustedLater) : (settlement.paid_amount || settlement.balance_to_driver))}</strong> via <strong>${settlement.payment_mode}</strong>
           ${settlement.payment_date ? ` · Paid on <strong>${formatDateDMY(settlement.payment_date)}</strong>` : ''}
           ${settlement.reference_no ? ` · Ref/UTR: <strong>${settlement.reference_no}</strong>` : ''}
           ${(settlement as any).advance_given_by_name ? ` · Advance given by: <strong>${(settlement as any).advance_given_by_name}</strong>` : ''}
@@ -1692,6 +1697,8 @@ export const generateReportsPdfHtml = (data: ReportsPdfData): string => {
     const sumExp = items.reduce((acc, s) => acc + (parseFloat(String(s.total_expenses)) || 0), 0);
     const sumAdv = items.reduce((acc, s) => acc + (parseFloat(String(s.advance_paid)) || 0), 0);
     const outcome = (s: any) => {
+      const Ls = ledgerOf(s);
+      if (Ls) return { needToPay: Ls.need_to_pay, inHand: Ls.in_hand_after };
       const expenses = Math.round(Number(s.total_expenses || 0));
       const managerGiven = Math.round(Number(s.manager_advance ?? s.initial_trip_advance ?? 0));
       const priorDeficit = Math.round(Number(s.prior_deficit_deduction || 0));
@@ -1707,7 +1714,8 @@ export const generateReportsPdfHtml = (data: ReportsPdfData): string => {
       return { needToPay, inHand };
     };
     const sumNeed = items.reduce((acc, s) => acc + outcome(s).needToPay, 0);
-    const sumInHand = items.reduce((acc, s) => acc + outcome(s).inHand, 0);
+    // In hand carries into the next trip, so only each driver's latest settlement counts toward the total.
+    const sumInHand = sumDriversInHand(items, (s) => outcome(s).inHand);
 
     const rows = items.map((s, i) => {
       const exp = settlementExpenseBreakdown(s);
@@ -2357,13 +2365,16 @@ export const generateDriverStatementHtml = (
         const tripRow = story.kind === 'DIRECT_ADVANCE'
           ? null
           : (data.trips_and_expenses || []).find((t: any) => Number(t.trip_id || t.id) === Number(story.tripId));
+        const TL = story.kind === 'DIRECT_ADVANCE' ? null : ledgerOf(tripRow);
         const withTrip = story.kind === 'DIRECT_ADVANCE'
           ? 0
+          : TL ? TL.trip_advance
           : (tripRow && tripRow.manager_advance != null
             ? Math.round(parseFloat(String(tripRow.manager_advance)) || 0)
             : tripAdvance);
         const withoutTrip = story.kind === 'DIRECT_ADVANCE'
           ? Math.round(story.totalAdvance || 0)
+          : TL ? TL.carried_in
           : (tripRow && tripRow.without_trip_advance != null
             ? Math.max(0, Math.round(parseFloat(String(tripRow.without_trip_advance)) || 0), Math.round(parseFloat(String(tripRow.owner_given || 0)) || 0))
             : Math.max(withoutTripTotal, ownerAdvance));
@@ -2393,22 +2404,22 @@ export const generateDriverStatementHtml = (
           cleaning_expense: tripRow?.cleaning_expense,
           other_expense: tripRow?.other_expense,
         });
-        const leftoverRaw = Math.round(story.inHandUsed || 0);
+        const leftoverRaw = TL ? 0 : Math.round(story.inHandUsed || 0);
         const leftoverUsed = leftoverRaw > 0 && (leftoverRaw === ownerAdvance || leftoverRaw === withoutTrip) ? 0 : leftoverRaw;
-        const expensesAmt = story.kind === 'DIRECT_ADVANCE' ? 0 : Math.round(exp.total || story.totalExpenses || 0);
+        const expensesAmt = story.kind === 'DIRECT_ADVANCE' ? 0 : TL ? TL.expenses : Math.round(exp.total || story.totalExpenses || 0);
         const pool = withTrip + withoutTrip + leftoverUsed;
-        const stmtNeed = tripRow && tripRow.need_to_pay != null
+        const stmtNeed = TL ? TL.need_to_pay : tripRow && tripRow.need_to_pay != null
           ? Math.round(parseFloat(String(tripRow.need_to_pay)) || 0)
           : Math.max(0, expensesAmt - pool - cashPaid);
-        const stmtInHand = stmtNeed > 0.5
+        const stmtInHand = TL ? TL.in_hand_after : stmtNeed > 0.5
           ? 0
           : (tripRow && tripRow.in_hand != null
             ? Math.round(parseFloat(String(tripRow.in_hand)) || 0)
             : Math.max(0, pool - expensesAmt));
         const ownerUsed = Math.min(withoutTrip, Math.max(0, expensesAmt - withTrip));
-        const ownerApplied = leftoverUsed > 0 ? 0 : Math.max(Math.round(br.adjusted || 0), ownerUsed);
-        const laterPaidAmt = Math.round(laterCovered || 0);
-        const laterIsDuplicate = laterPaidAmt > 0 && (
+        const ownerApplied = TL || leftoverUsed > 0 ? 0 : Math.max(Math.round(br.adjusted || 0), ownerUsed);
+        const laterPaidAmt = TL ? TL.adjusted_later : Math.round(laterCovered || 0);
+        const laterIsDuplicate = !TL && laterPaidAmt > 0 && (
           Math.abs(laterPaidAmt - ownerApplied) < 1
           || Math.abs(laterPaidAmt - leftoverUsed) < 1
           || Math.abs(laterPaidAmt - ownerUsed) < 1
@@ -2426,14 +2437,15 @@ export const generateDriverStatementHtml = (
             ownerName: ownName,
             withoutTripGivenBy,
             withoutTrip,
-            priorDeficit: reducedPrior,
-            effectiveAdvance: Math.max(0, withTrip - reducedPrior),
+            withoutTripLabel: TL ? 'Balance in hand before this trip (incl. advance without trip):' : undefined,
+            priorDeficit: TL ? TL.applied_to_prior : reducedPrior,
+            effectiveAdvance: TL ? TL.effective_advance : Math.max(0, withTrip - reducedPrior),
             ownerApplied: ownerApplied > leftoverUsed ? ownerApplied : 0,
             leftoverUsed,
             laterAdvanceAdjusted: laterPaidAmt > 0 && !laterIsDuplicate,
             laterPaid: laterPaidAmt,
-            paidAmount: cashPaid,
-            isCashDisbursement: cashPaid > 0,
+            paidAmount: TL ? TL.cash_paid : cashPaid,
+            isCashDisbursement: TL ? TL.cash_paid > 0 : cashPaid > 0,
             mode: cashSettles[0]?.by || 'CASH',
             settledBy: cashSettles[0]?.by || '',
             needToPay: stmtNeed,

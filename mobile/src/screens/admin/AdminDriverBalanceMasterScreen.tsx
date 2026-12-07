@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { ledgerOf, settlementNet, SettlementLedger } from '../../utils/settlementMoney';
 import {
   View,
   Text,
@@ -74,26 +75,8 @@ import { driverSummaryExpense } from '../../utils/expenseBreakdown';
 
 const DRIVER_DOC_VIEW = 5;
 
-const getNetBalance = (s: Settlement) => {
-  const expenses = Math.round(Number(s.total_expenses || 0));
-  const managerGiven = Math.round(Number(s.manager_advance ?? s.initial_trip_advance ?? 0));
-  const priorDeficit = Math.round(Number(s.prior_deficit_deduction || 0));
-  const manager = (s as any).effective_manager_advance != null
-    ? Math.round(Number((s as any).effective_manager_advance))
-    : Math.max(0, managerGiven - priorDeficit);
-  const ownerGiven = Math.round(Number(s.owner_given || 0));
-  const leftoverUsed = Math.round(Number(s.owner_leftover_used || 0));
-  const withoutTrip = Math.max(0, Math.round(Number(s.without_trip_advance || 0)), ownerGiven);
-  const leftoverIsSameAsWithoutTrip = leftoverUsed > 0 && (leftoverUsed === ownerGiven || leftoverUsed === withoutTrip);
-  const priorInHand = leftoverIsSameAsWithoutTrip ? 0 : leftoverUsed > 0
-    ? leftoverUsed
-    : Math.round(Number(s.previous_driver_balance || 0));
-  const cashPaid = s.payment_mode !== 'ADJUSTED_ADVANCE' ? Math.round(Number(s.paid_amount || 0)) : 0;
-  const totalAdvance = manager + withoutTrip + priorInHand;
-  const remaining = totalAdvance - expenses;
-  if (remaining > 0) return -remaining;
-  return Math.max(0, expenses - totalAdvance - cashPaid);
-};
+// + = still to pay the driver for this trip, − = driver holds this much after it (backend driver ledger).
+const getNetBalance = (s: Settlement) => settlementNet(s);
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -632,8 +615,61 @@ export const AdminDriverBalanceMasterScreen: React.FC<{ navigation: any }> = ({ 
     }
   };
 
+  const ledgerChip = (label: string, value: number, color: string, bg: string, sub?: string) => (
+    <View key={label} style={{ backgroundColor: bg, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 5, marginBottom: 4 }}>
+      <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+        <Text style={{ fontSize: 11, fontWeight: '800', color }}>{label}</Text>
+        <Text style={{ fontSize: 11, fontWeight: '800', color }}>{formatCurrency(value)}</Text>
+      </View>
+      {sub ? <Text style={{ fontSize: 10, fontWeight: '700', color, marginTop: 1 }}>{sub}</Text> : null}
+    </View>
+  );
+
+  // in hand before + (trip advance − prior dues) − expenses = balance in hand, or a shortfall paid by cash / later advance.
+  const renderLedgerTripStatement = (trip: Trip, s: Settlement | undefined, L: SettlementLedger) => {
+    const giver = String((s as any)?.advance_given_by_name || '').trim();
+    const withoutTripGivenBy = String((s as any)?.without_trip_given_by || '').trim();
+    const settled = String(s?.settlement_status || (trip as any).settlement_status || '').toUpperCase() === 'SETTLED';
+    const needPay = L.need_to_pay;
+    const inHand = L.in_hand_after;
+    const statusLabel = needPay > 0.5
+      ? 'Need to Pay'
+      : inHand > 0.5
+        ? 'Cash in Hand'
+        : settled
+          ? (L.cash_paid > 0.5 ? 'Settled' : L.adjusted_later > 0.5 ? 'Settled · Adjusted' : 'Settled')
+          : 'Pending';
+    return (
+      <View key={trip.id} style={styles.tripBlock}>
+        <Text style={styles.tripBlockTitle}>
+          Trip #{trip.id} · {formatDateDMY(trip.trip_date)}
+        </Text>
+        <Text style={styles.tripBlockMeta} numberOfLines={2}>
+          {trip.lorry_number || '—'}
+          {trip.party_name ? ` · ${trip.party_name}` : ''}
+          {trip.from_location || trip.to_location ? ` · ${trip.from_location || '—'} → ${trip.to_location || '—'}` : ''}
+        </Text>
+        {ledgerChip('With trip', L.trip_advance, '#1d4ed8', '#eff6ff', giver ? `Given by: ${giver}` : undefined)}
+        {L.carried_in > 0.5 ? ledgerChip('In hand before trip', L.carried_in, '#c2410c', '#fff7ed', withoutTripGivenBy ? `Without trip: ${withoutTripGivenBy}` : undefined) : null}
+        {L.applied_to_prior > 0.5 ? ledgerChip('Used for prior dues', L.applied_to_prior, '#c2410c', '#fff7ed') : null}
+        {L.cash_paid > 0.5 ? ledgerChip('Settlement paid', L.cash_paid, '#047857', '#ecfdf5') : null}
+        {L.adjusted_later > 0.5 ? ledgerChip('Adjusted from later advance', L.adjusted_later, '#047857', '#ecfdf5') : null}
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 }}>
+          <Text style={{ fontSize: 10, fontWeight: '700', color: '#b45309' }}>Expenses {formatCurrency(L.expenses)}</Text>
+          <Text style={{ fontSize: 10, fontWeight: '800', color: needPay > 0.5 ? '#dc2626' : inHand > 0.5 ? '#059669' : '#64748b' }}>
+            {statusLabel}
+            {needPay > 0.5 ? ` ${formatCurrency(needPay)}` : inHand > 0.5 ? ` ${formatCurrency(inHand)}` : ''}
+          </Text>
+        </View>
+      </View>
+    );
+  };
+
   const renderTripStatement = (trip: Trip, settlements: Settlement[]) => {
     const s = settlements.find((x) => Number(x.trip_id) === Number(trip.id));
+    // Backend driver ledger for this trip, when the settlement row carries it.
+    const L = ledgerOf(s) || ledgerOf(trip);
+    if (L) return renderLedgerTripStatement(trip, s, L);
     const manager = Math.round(Number(s?.manager_advance ?? (trip as any).initial_trip_advance ?? trip.advance_paid ?? 0));
     const ownerAdvance = Math.round(Number(s?.owner_given || 0));
     const withoutTrip = Math.max(0, Math.round(Number((s as any)?.without_trip_advance || 0)), ownerAdvance);

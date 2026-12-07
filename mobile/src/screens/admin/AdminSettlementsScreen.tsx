@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
+  ledgerOf, settlementNet, settlementTripAdvance, settlementCarriedIn, settlementPriorApplied,
+  settlementCashPaid, settlementAdjustedLater, settlementNeedToPay, settlementInHand, settlementExpenses,
+} from '../../utils/settlementMoney';
+import {
   View,
   Text,
   StyleSheet,
@@ -72,32 +76,13 @@ const formatCurrency = (val: number | string) => {
   return `₹${Math.round(num).toLocaleString('en-IN')}`;
 };
 
-const getNetBalance = (s: Settlement) => {
-  const expenses = Math.round(Number(s.total_expenses || 0));
-  const managerGiven = Math.round(Number(s.manager_advance ?? s.initial_trip_advance ?? 0));
-  const priorDeficit = Math.round(Number(s.prior_deficit_deduction || 0));
-  const manager = (s as any).effective_manager_advance != null
-    ? Math.round(Number((s as any).effective_manager_advance))
-    : Math.max(0, managerGiven - priorDeficit);
-  const ownerGiven = Math.round(Number(s.owner_given || 0));
-  const leftoverUsed = Math.round(Number(s.owner_leftover_used || 0));
-  const withoutTrip = Math.max(0, Math.round(Number(s.without_trip_advance || 0)), ownerGiven);
-  const leftoverIsSameAsWithoutTrip = leftoverUsed > 0 && (leftoverUsed === ownerGiven || leftoverUsed === withoutTrip);
-  const priorInHand = leftoverIsSameAsWithoutTrip ? 0 : leftoverUsed > 0
-    ? leftoverUsed
-    : Math.round(Number(s.previous_driver_balance || 0));
-  const cashPaid = s.payment_mode !== 'ADJUSTED_ADVANCE' ? Math.round(Number(s.paid_amount || 0)) : 0;
-  const totalAdvance = manager + withoutTrip + priorInHand;
-  const remaining = totalAdvance - expenses;
-  if (remaining > 0) return -remaining;
-  return Math.max(0, expenses - totalAdvance - cashPaid);
-};
+// + = still to pay the driver for this trip, − = driver holds this much after it (backend driver ledger).
+const getNetBalance = (s: Settlement) => settlementNet(s);
 
-const getTripAdvancePaid = (s: Settlement) => {
-  const manager = Math.round(parseFloat(String(s.manager_advance ?? s.initial_trip_advance ?? 0)) || 0);
-  const leftoverUsed = Math.round(parseFloat(String(s.owner_leftover_used ?? 0)) || 0);
-  return manager > 0 ? manager : leftoverUsed;
-};
+const getTripAdvancePaid = (s: Settlement) => settlementTripAdvance(s);
+// A newer advance automatically pays a trip's dues (driver ledger, oldest first), so a trip that is
+// still owed means the driver holds nothing to adjust it from: it can only be paid in cash.
+const isCoveredByAdvanceFn = (_s: Settlement) => false;
 
 function getThisWeekRange() {
   const today = new Date();
@@ -354,20 +339,17 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
         'Loading',
         'Unloading',
         'Full Expenses',
-        'Advance',
-        'Owner Advance',
-        'Advance Balance in Hand',
+        'Advance with Trip',
+        'In Hand Before Trip',
+        'Used for Prior Dues',
+        'Cash Paid',
+        'Adjusted from Later Advance',
         'Need to Pay',
         'Balance in Hand',
         'Status',
       ];
       const rows = filtered.map((s) => {
-        const manager = Math.round(parseFloat(String(s.manager_advance ?? s.initial_trip_advance ?? 0)) || 0);
-        const leftoverUsed = Math.round(parseFloat(String(s.owner_leftover_used ?? 0)) || 0);
-        const ownerAdvance = Math.round(Number(s.owner_given || 0) || leftoverUsed);
-        const ownerAdvanceBal = Math.round(parseFloat(String(s.owner_balance ?? 0)) || 0);
         const exp = settlementExpenseBreakdown(s);
-        const net = getNetBalance(s);
         return [
           `SET-${s.id}`,
           s.trip_id,
@@ -382,11 +364,13 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
           exp.loading,
           exp.unloading,
           exp.total,
-          manager,
-          ownerAdvance,
-          ownerAdvanceBal > 0 ? ownerAdvanceBal : leftoverUsed,
-          net > 0 ? net : 0,
-          net < 0 ? Math.abs(net) : ownerAdvanceBal,
+          settlementTripAdvance(s),
+          settlementCarriedIn(s),
+          settlementPriorApplied(s),
+          settlementCashPaid(s),
+          settlementAdjustedLater(s),
+          settlementNeedToPay(s),
+          settlementInHand(s),
           s.settlement_status,
         ];
       });
@@ -399,6 +383,7 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
   };
 
   const renderAdvancePaid = (s: Settlement) => {
+    const L = ledgerOf(s);
     const manager = Math.round(parseFloat(String(s.manager_advance ?? s.initial_trip_advance ?? 0)) || 0);
     const leftoverUsed = Math.round(parseFloat(String(s.owner_leftover_used ?? s.previous_driver_balance ?? 0)) || 0);
     const ownerAdvance = Math.round(Number(s.owner_given || 0));
@@ -409,10 +394,20 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
     const giverTag = giverRole === 'ADMIN' ? 'Admin' : giverRole === 'OWNER' ? 'Owner' : giverRole === 'MANAGER' ? 'Manager' : 'Admin';
     const ownName = String(s.advance_owner_name || '').trim();
     const withoutTripGivenBy = String((s as any).without_trip_given_by || '').trim();
-    const rows: { label: string; value: number; color: string; bg: string; sub?: string }[] = [
+    const rows: { label: string; value: number; color: string; bg: string; sub?: string }[] = L ? [
+      { label: 'With trip', value: L.trip_advance, color: '#1d4ed8', bg: '#eff6ff', sub: giverName ? `${giverTag}: ${giverName}` : undefined },
+    ] : [
       { label: 'With trip', value: manager, color: '#1d4ed8', bg: '#eff6ff', sub: giverName ? `${giverTag}: ${giverName}` : undefined },
       { label: 'Without trip', value: Math.max(withoutTrip, ownerAdvance), color: '#c2410c', bg: '#fff7ed', sub: withoutTripGivenBy ? `Given by: ${withoutTripGivenBy}` : ownName ? `Owner: ${ownName}` : undefined },
     ];
+    if (L) {
+      // Backend ledger: in hand before + (trip advance − prior dues) − expenses = balance in hand / shortfall.
+      if (L.carried_in > 0) rows.push({ label: 'In hand before trip', value: L.carried_in, color: '#c2410c', bg: '#fff7ed', sub: withoutTripGivenBy ? `Without trip: ${withoutTripGivenBy}` : undefined });
+      if (L.applied_to_prior > 0) rows.push({ label: 'Used for prior dues', value: L.applied_to_prior, color: '#c2410c', bg: '#fff7ed' });
+      if (L.cash_paid > 0) rows.push({ label: 'Settlement paid', value: L.cash_paid, color: '#047857', bg: '#ecfdf5' });
+      if (L.adjusted_later > 0) rows.push({ label: 'Adjusted from later advance', value: L.adjusted_later, color: '#047857', bg: '#ecfdf5' });
+      if (L.in_hand_after > 0) rows.push({ label: 'Balance in hand', value: L.in_hand_after, color: '#047857', bg: '#ecfdf5' });
+    } else {
     const cashPaid = s.payment_mode !== 'ADJUSTED_ADVANCE' ? Math.round(Number(s.paid_amount || 0)) : 0;
     if (cashPaid > 0.5) {
       rows.push({ label: 'Settlement paid', value: cashPaid, color: '#047857', bg: '#ecfdf5' });
@@ -437,6 +432,7 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
     }
     if (isOwnerLeftover) {
       rows.push({ label: ownBalLabel, value: leftoverUsed, color: '#047857', bg: '#ecfdf5' });
+    }
     }
     return (
       <View style={styles.advanceStack}>
@@ -465,12 +461,12 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
 
   const handleSettleFromAdvance = (settlement: Settlement) => {
     const netBal = getNetBalance(settlement);
+    if (netBal > 0) {
+      Alert.alert('Cash payment needed', `Driver is still owed ₹${netBal.toLocaleString('en-IN')} for Trip #${settlement.trip_id}. Record a cash / UPI / bank payment instead.`);
+      return;
+    }
     const surplus = Math.abs(netBal);
-    const driverCurrentBal = parseFloat(String(settlement.driver_current_balance ?? 0));
-    const isCoveredByAdvance = netBal > 0 && driverCurrentBal >= 0;
-    const msg = isCoveredByAdvance
-      ? `Settle Trip #${settlement.trip_id} by adjusting ₹${netBal.toLocaleString('en-IN')} pending dues from driver advance balance?\n\nDriver currently holds ₹${driverCurrentBal.toLocaleString('en-IN')} advance.\nNo cash payout required.`
-      : surplus > 0
+    const msg = surplus > 0
       ? `Settle Trip #${settlement.trip_id} by deducting expenses from driver advance?\nDriver holds ₹${surplus.toLocaleString('en-IN')} remaining in hand.\nNo cash payout.`
       : `Settle Trip #${settlement.trip_id} from driver advance?\nNo cash payout required.`;
 
@@ -484,10 +480,8 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
             await adminSettlementService.settlePayment(settlement.id, {
               payment_mode: 'ADJUSTED_ADVANCE',
               payment_date: new Date().toISOString().split('T')[0],
-              paid_amount: isCoveredByAdvance ? netBal : 0,
-              notes: isCoveredByAdvance
-                ? `Pending dues of ₹${netBal.toFixed(2)} adjusted from driver advance.`
-                : `Trip expenses deducted from driver advance. Remaining: ₹${surplus.toFixed(2)}.`,
+              paid_amount: 0,
+              notes: `Trip expenses deducted from driver advance. Remaining: ₹${surplus.toFixed(2)}.`,
             });
             loadSettlements();
             loadUnsettledTrips();
@@ -568,14 +562,14 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
 
   const renderPayable = (s: Settlement) => {
     const netBal = getNetBalance(s);
-    const prevInHand = parseFloat(String(s.previous_driver_balance || 0));
-    const tripExp = parseFloat(String(s.total_expenses || 0));
-    const tripAdv = getTripAdvancePaid(s);
+    const prevInHand = settlementCarriedIn(s);
+    const tripExp = settlementExpenses(s);
+    const tripAdv = Math.max(0, getTripAdvancePaid(s) - settlementPriorApplied(s));
     const isSettled = s.settlement_status === 'SETTLED';
-    const paidAmt = parseFloat(String(s.paid_amount || 0));
+    const Lp = ledgerOf(s);
+    const paidAmt = Lp ? (s.payment_mode === 'ADJUSTED_ADVANCE' ? Lp.adjusted_later : Lp.cash_paid) : parseFloat(String(s.paid_amount || 0));
     const takenFromHand = prevInHand > 0 ? Math.min(prevInHand, Math.max(0, tripExp - tripAdv)) : 0;
-    const driverCurrentBalance = parseFloat(String(s.driver_current_balance ?? 0));
-    const isCoveredByAdvance = !isSettled && netBal > 0 && driverCurrentBalance >= 0;
+    const isCoveredByAdvance = !isSettled && netBal > 0 && isCoveredByAdvanceFn(s);
 
     if (isSettled) {
       if (s.payment_mode === 'ADJUSTED_ADVANCE' && paidAmt > 0) {
@@ -623,8 +617,8 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
     if (netBal > 0) {
       return (
         <View style={[styles.payableBox, { backgroundColor: '#fef2f2' }]}>
-          {prevInHand > 0 ? (
-            <Text style={styles.payableHint}>Already in hand taken: {formatCurrency(prevInHand)}</Text>
+          {takenFromHand > 0 ? (
+            <Text style={styles.payableHint}>Already in hand taken: {formatCurrency(takenFromHand)}</Text>
           ) : null}
           <Text style={[styles.payableAmount, { color: '#b91c1c' }]}>Need to Pay {formatCurrency(netBal)}</Text>
           <Text style={[styles.payableHint, { color: '#b91c1c' }]}>Payable to Driver</Text>
@@ -991,9 +985,8 @@ export const AdminSettlementsScreen: React.FC<{ navigation: any; route?: any }> 
         >
           {filtered.map((s) => {
             const netBal = getNetBalance(s);
-            const driverCurrentBal = parseFloat(String(s.driver_current_balance ?? 0));
             const isCoveredByAdvance =
-              s.settlement_status !== 'SETTLED' && netBal > 0 && driverCurrentBal >= 0;
+              s.settlement_status !== 'SETTLED' && netBal > 0 && isCoveredByAdvanceFn(s);
             const st = isCoveredByAdvance
               ? { bg: '#ecfdf5', text: '#059669', label: 'COVERED BY ADVANCE' }
               : { ...statusColor(s.settlement_status), label: s.settlement_status };

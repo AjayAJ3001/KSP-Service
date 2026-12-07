@@ -7,6 +7,13 @@ import { applyOwnerScope, applyVehicleScope, assertOwnerVehicle, assertOwnerVehi
 import { matchWeighBillToTrip, normalizeVehicleNo, parseWeighBillText, vehicleNosMatch } from '../utils/parseWeighBill';
 import { decodeBillImage, hashBillImage, ocrWeighBill } from '../utils/weighBillOcr';
 import { assertManagerCanDisburse } from '../utils/managerWallet';
+import { attachTripLedgers, lockDriverMoney, recomputeDriverSettlements } from '../utils/driverLedger';
+import { assertCanManageTripMoney, loadTripForAccess } from '../utils/tripAccess';
+
+const reconcileDriver = async (driverId: any, userId?: number) => {
+  if (!driverId) return;
+  try { await recomputeDriverSettlements(driverId, null, userId); } catch (err) { console.error('Error recomputing driver settlements:', err); }
+};
 
 const duplicateBillMessage = (dup: { id: number; trip_date?: string; weigh_bill_slip_no?: string; weigh_bill_date?: string }) => {
   const slip = dup.weigh_bill_slip_no ? ` slip ${dup.weigh_bill_slip_no}` : '';
@@ -270,7 +277,9 @@ export const getTrips = asyncHandler(async (req: AuthRequest, res: Response): Pr
   ]);
   const total = parseInt(countResult.rows[0].count);
 
-  res.json({ success: true, message: 'Trips retrieved.', data: { items: result.rows, total, page, limit, totalPages: Math.ceil(total / limit) } });
+  // Per-trip driver money (ledger, need_to_pay, in_hand) so trip lists show the same figures as the slips.
+  const items = await attachTripLedgers({ query }, result.rows);
+  res.json({ success: true, message: 'Trips retrieved.', data: { items, total, page, limit, totalPages: Math.ceil(total / limit) } });
 });
 
 export const getTripById = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -358,7 +367,8 @@ export const getTripById = asyncHandler(async (req: AuthRequest, res: Response):
     }
   }
 
-  res.json({ success: true, message: 'Trip retrieved.', data: result.rows[0] });
+  const [trip] = await attachTripLedgers({ query }, [result.rows[0]]);
+  res.json({ success: true, message: 'Trip retrieved.', data: trip });
 });
 
 export const createTrip = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -395,9 +405,21 @@ export const createTrip = asyncHandler(async (req: AuthRequest, res: Response): 
   const client = await getClient();
   try {
     await client.query('BEGIN');
+    {
+      // Lock every driver whose money this request touches, in a fixed order.
+      const oldDraftDriver = cancel_draft_trip_id
+        ? (await client.query('SELECT driver_id FROM trips WHERE id = $1', [cancel_draft_trip_id])).rows[0]?.driver_id
+        : null;
+      for (const d of [...new Set([Number(driver_id), Number(oldDraftDriver)].filter((x) => x > 0))].sort((x, y) => x - y)) {
+        await lockDriverMoney(client, d);
+      }
+    }
 
     // If a previous DRAFT trip exists (manager went back and changed details), delete it cleanly
+    let cancelledDraftDriverId: number | null = null;
     if (cancel_draft_trip_id) {
+      const oldDraft = await client.query(`SELECT driver_id FROM trips WHERE id = $1 AND status = 'DRAFT'`, [cancel_draft_trip_id]);
+      cancelledDraftDriverId = oldDraft.rows[0]?.driver_id ? Number(oldDraft.rows[0].driver_id) : null;
       await client.query(`DELETE FROM driver_expenses WHERE trip_id = $1`, [cancel_draft_trip_id]);
       await client.query(`DELETE FROM trips WHERE id = $1 AND status = 'DRAFT'`, [cancel_draft_trip_id]);
       await createAuditLog(req.user?.id, 'CANCEL_DRAFT_TRIP', 'TRIPS', cancel_draft_trip_id, { reason: 'Manager resubmitted with updated details' });
@@ -406,33 +428,8 @@ export const createTrip = asyncHandler(async (req: AuthRequest, res: Response): 
     const entered_advance = Math.max(0, Math.round(parseFloat(advance_paid) || 0));
     await assertManagerCanDisburse(req, entered_advance);
 
-    // Calculate if admin owes driver any money from prior trips (unsettled pending balance)
-    const driverDeficitRes = await client.query(
-      `SELECT
-         COALESCE((
-           SELECT SUM(
-             COALESCE(s.total_expenses, (SELECT SUM(de.amount) FROM driver_expenses de WHERE de.trip_id = t.id), 0)
-           )
-           FROM trips t LEFT JOIN settlements s ON s.trip_id = t.id
-           WHERE t.driver_id = $1 AND t.status NOT IN ('CANCELLED', 'DRAFT')
-         ), 0) -
-         (
-           COALESCE((
-             SELECT SUM(da.amount) FROM driver_advances da
-             WHERE da.driver_id = $1
-               AND (da.trip_id IS NULL OR NOT EXISTS (SELECT 1 FROM truck_advances ta2 WHERE ta2.trip_id = da.trip_id))
-           ), 0) +
-           COALESCE((SELECT SUM(oa.amount) FROM owner_advances oa WHERE oa.driver_id = $1), 0) +
-           COALESCE((SELECT SUM(ta.amount) FROM truck_advances ta WHERE ta.driver_id = $1), 0) +
-           COALESCE((SELECT SUM(tr.advance_paid) FROM trips tr WHERE tr.driver_id = $1 AND tr.status NOT IN ('CANCELLED', 'DRAFT') AND NOT EXISTS (SELECT 1 FROM truck_advances ta WHERE ta.trip_id = tr.id) AND NOT EXISTS (SELECT 1 FROM driver_advances da3 WHERE da3.trip_id = tr.id)), 0) +
-           COALESCE((SELECT SUM(dsp.amount) FROM driver_settlement_payments dsp JOIN settlements st ON dsp.settlement_id = st.id JOIN trips tr ON st.trip_id = tr.id WHERE tr.driver_id = $1), 0)
-         ) as pending_deficit`,
-      [driver_id]
-    );
-
-    const pendingDeficit = Math.max(0, Math.round(parseFloat(driverDeficitRes.rows[0]?.pending_deficit || 0)));
-    const deduction = Math.min(entered_advance, pendingDeficit);
-    const effective_trip_advance = Math.max(0, entered_advance - deduction);
+    let deduction = 0; // filled in from the driver ledger after the advance is recorded
+    let effective_trip_advance = entered_advance;
 
     const billHash = weigh_bill_hash ? String(weigh_bill_hash) : null;
     const billSlip = weigh_bill_slip_no ? String(weigh_bill_slip_no) : null;
@@ -495,70 +492,6 @@ export const createTrip = asyncHandler(async (req: AuthRequest, res: Response): 
        billHash, billSlip, billVehicle, weigh_bill_net_weight || null, weigh_bill_accepted_weight || null, weigh_bill_image || null, billDate]
     );
 
-    // If a portion of advance was deducted to settle prior trip dues:
-    if (deduction > 0) {
-      let remainingDeduction = deduction;
-
-      // Partially or fully settle any prior PENDING settlements for this driver
-      const pendingSettlements = await client.query(
-        `SELECT s.id, s.trip_id, s.balance_to_driver, s.net_balance_to_driver, s.paid_amount
-         FROM settlements s
-         JOIN trips t ON s.trip_id = t.id
-         WHERE t.driver_id = $1 AND s.settlement_status = 'PENDING' AND COALESCE(s.net_balance_to_driver, s.balance_to_driver, 0) > 0
-         ORDER BY t.trip_date ASC, t.id ASC, s.created_at ASC`,
-        [driver_id]
-      );
-
-      for (const pRow of pendingSettlements.rows) {
-        if (remainingDeduction <= 0) break;
-        const owed = Math.max(0, Math.round(parseFloat(pRow.net_balance_to_driver ?? pRow.balance_to_driver ?? 0)));
-        const settleAmt = Math.min(remainingDeduction, owed);
-        const remainingOwed = owed - settleAmt;
-        const newPaidAmount = Math.round((parseFloat(pRow.paid_amount || 0) + settleAmt) * 100) / 100;
-        const isSettled = remainingOwed <= 0;
-        const noteAddition = isSettled
-          ? `Fully settled via ₹${settleAmt} deduction from Trip #${result.rows[0].id} advance`
-          : `Partially settled: ₹${settleAmt} adjusted from Trip #${result.rows[0].id} advance (Remaining balance: ₹${remainingOwed})`;
-
-        if (isSettled) {
-          await client.query(
-            `UPDATE settlements
-             SET settlement_status = 'SETTLED',
-                 payment_mode = 'ADJUSTED_ADVANCE',
-                 payment_date = $1,
-                 paid_amount = $2,
-                 net_balance_to_driver = $3,
-                 notes = CASE WHEN notes IS NULL OR notes = '' THEN $4::text ELSE notes || ' | ' || $4::text END,
-                 settled_by = $5,
-                 settled_at = NOW(),
-                 updated_at = NOW()
-             WHERE id = $6`,
-            [normalized_trip_date, newPaidAmount, remainingOwed, noteAddition, req.user?.id, pRow.id]
-          );
-        } else {
-          await client.query(
-            `UPDATE settlements
-             SET settlement_status = 'PENDING',
-                 payment_date = $1,
-                 paid_amount = $2,
-                 net_balance_to_driver = $3,
-                 notes = CASE WHEN notes IS NULL OR notes = '' THEN $4::text ELSE notes || ' | ' || $4::text END,
-                 updated_at = NOW()
-             WHERE id = $5`,
-            [normalized_trip_date, newPaidAmount, remainingOwed, noteAddition, pRow.id]
-          );
-        }
-
-        await client.query(
-          `INSERT INTO driver_settlement_payments (settlement_id, trip_id, amount, payment_mode, payment_date, notes, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [pRow.id, pRow.trip_id, settleAmt, 'ADJUSTED_ADVANCE', normalized_trip_date, `Adjusted ₹${settleAmt} from Trip #${result.rows[0].id} advance`, req.user?.id]
-        );
-
-        remainingDeduction -= settleAmt;
-      }
-    }
-
     if (entered_advance > 0) {
       await client.query(
         `INSERT INTO truck_advances (vehicle_id, driver_id, manager_id, amount, advance_date, notes, created_by, trip_id)
@@ -569,12 +502,20 @@ export const createTrip = asyncHandler(async (req: AuthRequest, res: Response): 
           req.user?.id,
           entered_advance,
           normalized_trip_date,
-          `Advance for Trip #${result.rows[0].id}${deduction > 0 ? ` (₹${deduction} adjusted to settle prior trip dues)` : ''}`,
+          `Advance for Trip #${result.rows[0].id}`,
           req.user?.id,
           result.rows[0].id,
         ]
       );
     }
+
+    if (cancelledDraftDriverId && cancelledDraftDriverId !== Number(driver_id)) {
+      await recomputeDriverSettlements(cancelledDraftDriverId, client, req.user?.id);
+    }
+    const ledger = await recomputeDriverSettlements(driver_id, client, req.user?.id);
+    deduction = Math.round(ledger?.byTrip.get(Number(result.rows[0].id))?.appliedToPrior || 0);
+    effective_trip_advance = Math.max(0, entered_advance - deduction);
+    result.rows[0].prior_deficit_deduction = deduction;
 
     await client.query('COMMIT');
     await createAuditLog(req.user?.id, 'CREATE_TRIP', 'TRIPS', result.rows[0].id, {
@@ -608,12 +549,25 @@ export const createTrip = asyncHandler(async (req: AuthRequest, res: Response): 
 
 export const deleteDraftTrip = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
-  const draftCheck = await query(`SELECT id FROM trips WHERE id = $1 AND status = 'DRAFT'`, [id]);
+  const draftCheck = await query(`SELECT id, driver_id, vehicle_id, created_by FROM trips WHERE id = $1 AND status = 'DRAFT'`, [id]);
   if (draftCheck.rows.length === 0) {
     throw new AppError('Draft trip not found or already finalized.', 404);
   }
-  await query('DELETE FROM driver_expenses WHERE trip_id = $1', [id]);
-  await query('DELETE FROM trips WHERE id = $1 AND status = \'DRAFT\'', [id]);
+  await assertCanManageTripMoney(req, await loadTripForAccess(id));
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    await lockDriverMoney(client, draftCheck.rows[0].driver_id);
+    await client.query('DELETE FROM driver_expenses WHERE trip_id = $1', [id]);
+    await client.query(`DELETE FROM trips WHERE id = $1 AND status = 'DRAFT'`, [id]); // its trip advance row is removed with it
+    await recomputeDriverSettlements(draftCheck.rows[0].driver_id, client, req.user?.id);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
   await createAuditLog(req.user?.id, 'DELETE_DRAFT_TRIP', 'TRIPS', parseInt(id as string), { reason: 'Draft trip cancelled' });
   res.json({ success: true, message: 'Draft trip discarded successfully.' });
 });
@@ -644,6 +598,7 @@ export const updateTrip = asyncHandler(async (req: AuthRequest, res: Response): 
     [normalized, id]
   );
 
+  await reconcileDriver(result.rows[0]?.driver_id, req.user?.id);
   await createAuditLog(req.user?.id, 'UPDATE_TRIP_DATE', 'TRIPS', id, {
     from: existing.rows[0].trip_date,
     to: normalized,
@@ -656,11 +611,22 @@ export const updateTripStatus = asyncHandler(async (req: AuthRequest, res: Respo
   const validStatuses = ['NEW', 'PAYMENT_PENDING', 'PARTIALLY_PAID', 'SETTLED', 'CANCELLED'];
   if (!validStatuses.includes(status)) throw new AppError('Invalid status.', 400);
 
+  const trip = await loadTripForAccess(req.params.id);
+  await assertCanManageTripMoney(req, trip);
+  if (status === 'SETTLED') {
+    const s = await query(`SELECT settlement_status, net_balance_to_driver FROM settlements WHERE trip_id = $1`, [req.params.id]);
+    if (!s.rows.length) throw new AppError('Generate the driver settlement before marking this trip settled.', 409);
+    if (s.rows[0].settlement_status !== 'SETTLED') {
+      throw new AppError(`Driver is still owed ₹${Math.round(parseFloat(s.rows[0].net_balance_to_driver || 0)).toLocaleString('en-IN')} on this trip. Pay the driver first.`, 409);
+    }
+  }
+
   const result = await query(
     `UPDATE trips SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
     [status, req.params.id]
   );
   if (result.rows.length === 0) throw new AppError('Trip not found.', 404);
+  await reconcileDriver(trip.driver_id, req.user?.id);
 
   await createAuditLog(req.user?.id, `UPDATE_TRIP_STATUS_${status}`, 'TRIPS', req.params.id);
   res.json({ success: true, message: 'Trip status updated.', data: result.rows[0] });
@@ -668,13 +634,14 @@ export const updateTripStatus = asyncHandler(async (req: AuthRequest, res: Respo
 
 export const deleteTrip = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
-  const existing = await query('SELECT id, trip_date, total_freight FROM trips WHERE id = $1', [id]);
+  const existing = await query('SELECT id, trip_date, total_freight, driver_id FROM trips WHERE id = $1', [id]);
   if (existing.rows.length === 0) throw new AppError('Trip not found.', 404);
 
   await query('DELETE FROM trip_payments WHERE trip_id = $1', [id]);
   await query('DELETE FROM driver_expenses WHERE trip_id = $1', [id]);
   await query('DELETE FROM settlements WHERE trip_id = $1', [id]);
   await query('DELETE FROM trips WHERE id = $1', [id]);
+  await reconcileDriver(existing.rows[0].driver_id, req.user?.id);
 
   await createAuditLog(req.user?.id, 'DELETE_TRIP', 'TRIPS', id, existing.rows[0]);
   res.json({ success: true, message: 'Trip and associated records deleted successfully.' });

@@ -3,6 +3,7 @@ import { tripStartedByLabel } from './tripStartedBy';
 import { buildDriverTripStories, getSettlementBreakdown, storyBalanceAdvance, storyCashSettlements } from './driverTripStories';
 import { PRINT_BRAND_CSS, printBrandLockup } from './printBrand';
 import { normalizeExpenseItems, settlementExpenseBreakdown } from './expenseBreakdown';
+import { ledgerOf } from './settlementMoney';
 import {
   SETTLEMENT_ACCOUNT_CSS,
   settlementAccountStatementHtml,
@@ -165,6 +166,9 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
   let periodText = data.dateRangeText || 'All Transactions';
 
   const leftoverAfterTrip = (story: typeof allStories[number]) => {
+    // Driver ledger: what the driver still held right after this trip.
+    const SL = ledgerOf(tripRows.find((t: any) => Number(t.trip_id) === Number(story.tripId)));
+    if (SL) return SL.in_hand_after;
     const fromPays = (story.laterPays || []).reduce((s, p) => (
       s + Math.round(p.leftoverInHand || Math.max(0, (p.totalGiven || 0) - (p.thisTripPaid || 0)))
     ), 0);
@@ -227,6 +231,29 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
       bannerLabel = 'THIS TRIP SETTLED';
       bannerDetail = `In Hand ${formatCurrency(balanceInHand)}. Need to Pay ${formatCurrency(0)}.`;
       bannerAmt = formatCurrency(balanceInHand);
+    }
+  }
+
+  // Single-trip statement: header totals come straight from the backend driver ledger for this trip.
+  const focusLedger = focus ? ledgerOf(tripRows.find((t: any) => Number(t.trip_id) === Number(focus.tripId))) : null;
+  if (focus && focusLedger) {
+    totalExpenses = focusLedger.expenses;
+    needToPay = focusLedger.need_to_pay;
+    balanceInHand = focusLedger.in_hand_after;
+    isDeficit = needToPay > 0.5;
+    isSurplus = !isDeficit && balanceInHand > 0.5;
+    if (isDeficit) {
+      bannerLabel = 'NEED TO PAY TO DRIVER';
+      bannerDetail = `In Hand ${formatCurrency(0)}. Office must pay ${formatCurrency(needToPay)} to driver.`;
+      bannerAmt = formatCurrency(needToPay);
+    } else if (isSurplus) {
+      bannerLabel = 'BALANCE IN HAND';
+      bannerDetail = `Driver holds ${formatCurrency(balanceInHand)} in hand. Need to Pay ${formatCurrency(0)}.`;
+      bannerAmt = formatCurrency(balanceInHand);
+    } else {
+      bannerLabel = 'THIS TRIP SETTLED';
+      bannerDetail = `In Hand ${formatCurrency(0)}. Need to Pay ${formatCurrency(0)}.`;
+      bannerAmt = formatCurrency(0);
     }
   }
 
@@ -325,13 +352,16 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
         const tripRow = story.kind === 'DIRECT_ADVANCE'
           ? null
           : (data.trips_and_expenses || []).find((t: any) => Number(t.trip_id || t.id) === Number(story.tripId));
+        const TL = story.kind === 'DIRECT_ADVANCE' ? null : ledgerOf(tripRow);
         const withTrip = story.kind === 'DIRECT_ADVANCE'
           ? 0
+          : TL ? TL.trip_advance
           : (tripRow && tripRow.manager_advance != null
             ? Math.round(parseFloat(String(tripRow.manager_advance)) || 0)
             : tripAdvance);
         const withoutTrip = story.kind === 'DIRECT_ADVANCE'
           ? Math.round(story.totalAdvance || 0)
+          : TL ? TL.carried_in
           : (tripRow && tripRow.without_trip_advance != null
             ? Math.max(0, Math.round(parseFloat(String(tripRow.without_trip_advance)) || 0), Math.round(parseFloat(String(tripRow.owner_given || 0)) || 0))
             : Math.max(withoutTripTotal, ownerAdvance));
@@ -361,22 +391,22 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
           cleaning_expense: tripRow?.cleaning_expense,
           other_expense: tripRow?.other_expense,
         });
-        const leftoverRaw = Math.round(story.inHandUsed || 0);
+        const leftoverRaw = TL ? 0 : Math.round(story.inHandUsed || 0);
         const leftoverUsed = leftoverRaw > 0 && (leftoverRaw === ownerAdvance || leftoverRaw === withoutTrip) ? 0 : leftoverRaw;
-        const expensesAmt = story.kind === 'DIRECT_ADVANCE' ? 0 : Math.round(exp.total || story.totalExpenses || 0);
+        const expensesAmt = story.kind === 'DIRECT_ADVANCE' ? 0 : TL ? TL.expenses : Math.round(exp.total || story.totalExpenses || 0);
         const pool = withTrip + withoutTrip + leftoverUsed;
-        const stmtNeed = tripRow && tripRow.need_to_pay != null
+        const stmtNeed = TL ? TL.need_to_pay : tripRow && tripRow.need_to_pay != null
           ? Math.round(parseFloat(String(tripRow.need_to_pay)) || 0)
           : Math.max(0, expensesAmt - pool - cashPaid);
-        const stmtInHand = stmtNeed > 0.5
+        const stmtInHand = TL ? TL.in_hand_after : stmtNeed > 0.5
           ? 0
           : (tripRow && tripRow.in_hand != null
             ? Math.round(parseFloat(String(tripRow.in_hand)) || 0)
             : Math.max(0, pool - expensesAmt));
         const ownerUsed = Math.min(withoutTrip, Math.max(0, expensesAmt - withTrip));
-        const ownerApplied = leftoverUsed > 0 ? 0 : Math.max(Math.round(br.adjusted || 0), ownerUsed);
-        const laterPaidAmt = Math.round(laterCovered || 0);
-        const laterIsDuplicate = laterPaidAmt > 0 && (
+        const ownerApplied = TL || leftoverUsed > 0 ? 0 : Math.max(Math.round(br.adjusted || 0), ownerUsed);
+        const laterPaidAmt = TL ? TL.adjusted_later : Math.round(laterCovered || 0);
+        const laterIsDuplicate = !TL && laterPaidAmt > 0 && (
           Math.abs(laterPaidAmt - ownerApplied) < 1
           || Math.abs(laterPaidAmt - leftoverUsed) < 1
           || Math.abs(laterPaidAmt - ownerUsed) < 1
@@ -394,14 +424,15 @@ export const generateDriverStatementHtml = (data: DriverStatementPdfData, option
             ownerName: ownName,
             withoutTripGivenBy,
             withoutTrip,
-            priorDeficit: reducedPrior,
-            effectiveAdvance: Math.max(0, withTrip - reducedPrior),
+            withoutTripLabel: TL ? 'Balance in hand before this trip (incl. advance without trip):' : undefined,
+            priorDeficit: TL ? TL.applied_to_prior : reducedPrior,
+            effectiveAdvance: TL ? TL.effective_advance : Math.max(0, withTrip - reducedPrior),
             ownerApplied: ownerApplied > leftoverUsed ? ownerApplied : 0,
             leftoverUsed,
             laterAdvanceAdjusted: laterPaidAmt > 0 && !laterIsDuplicate,
             laterPaid: laterPaidAmt,
-            paidAmount: cashPaid,
-            isCashDisbursement: cashPaid > 0,
+            paidAmount: TL ? TL.cash_paid : cashPaid,
+            isCashDisbursement: TL ? TL.cash_paid > 0 : cashPaid > 0,
             mode: cashSettles[0]?.by || 'CASH',
             settledBy: cashSettles[0]?.by || '',
             needToPay: stmtNeed,

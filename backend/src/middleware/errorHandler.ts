@@ -46,7 +46,8 @@ export const errorHandler = (
     message = 'Token expired. Please login again.';
   }
 
-  if (process.env.NODE_ENV === 'development') {
+  if (process.env.NODE_ENV === 'development' || statusCode === 500) {
+    // Unexpected failures are always logged; the client only gets the generic message.
     console.error('ERROR:', err);
   }
 

@@ -1860,7 +1860,16 @@ export const DriversPage: React.FC = () => {
       header: 'Advance Balance',
       render: (d) => {
         const bal = Math.max(0, parseFloat(String(d.remaining_advance_balance ?? 0)) || 0);
+        // Driver ledger: office still owes the driver this much (shown instead of a misleading "₹0 Settled").
+        const owed = Math.max(0, parseFloat(String(d.pending_owed_to_driver ?? 0)) || 0);
         const given = parseFloat(String(d.total_advance_given ?? 0)) || 0;
+        if (owed > 0.5) {
+          return (
+            <span style={{ display: 'inline-block', padding: '3px 10px', borderRadius: '12px', fontSize: '12px', fontWeight: 700, background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca' }} title={`Office must pay ₹${owed.toLocaleString('en-IN')} to driver`}>
+              ₹{owed.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Need to Pay
+            </span>
+          );
+        }
         if (given === 0) return <span style={{ color: '#94a3b8', fontSize: '12px' }}>—</span>;
         return (
           <div>

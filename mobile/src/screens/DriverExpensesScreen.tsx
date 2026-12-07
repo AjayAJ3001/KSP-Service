@@ -145,6 +145,10 @@ export const DriverExpensesScreen: React.FC<{ route: any; navigation: any }> = (
   const [totalExpenses, setTotalExpenses] = useState(0);
   const [advancePaid, setAdvancePaid] = useState(trip.advance_paid || 0);
   const [balanceToDriver, setBalanceToDriver] = useState(0);
+  // Part of this trip's advance that cleared the driver's older dues (driver ledger).
+  const [appliedToPrior, setAppliedToPrior] = useState(0);
+  // Already paid towards this trip: cash to the driver + later advances that covered it (driver ledger).
+  const [paidSoFar, setPaidSoFar] = useState(0);
   const [isSettled, setIsSettled] = useState(trip.status === 'SETTLED');
   const [isLoading, setIsLoading] = useState(true);
   const [pdfAction, setPdfAction] = useState<'print' | 'share' | 'download' | null>(null);
@@ -240,6 +244,8 @@ export const DriverExpensesScreen: React.FC<{ route: any; navigation: any }> = (
       setTotalExpenses(res.data.total_expenses || 0);
       setAdvancePaid(res.data.advance_paid || 0);
       setBalanceToDriver(res.data.balance_to_driver || 0);
+      setAppliedToPrior(Number((res.data as any).applied_to_prior) || 0);
+      setPaidSoFar((Number((res.data as any).cash_paid) || 0) + (Number((res.data as any).adjusted_later) || 0));
       applyServerDefaults(res.data);
       autoSavedRef.current = true;
 
@@ -759,9 +765,12 @@ export const DriverExpensesScreen: React.FC<{ route: any; navigation: any }> = (
             {isSettled
               ? `Trip settlement completed. Balance of ${formatCurrency(Math.abs(balanceToDriver))} settled with driver.`
               : balanceToDriver > 0
-              ? `Expenses ${formatCurrency(totalExpenses)} - Advance ${formatCurrency(advancePaid)}${driverCarryForwardBalance > 0 ? ` - Previous Trip Balance ${formatCurrency(driverCarryForwardBalance)}` : ''} = Admin / Manager needs to pay ${formatCurrency(balanceToDriver)} to driver`
+              ? (() => {
+                  // Driver ledger: expenses − (advance − used for older dues) − already in hand − paid = need to pay.
+                  return `Expenses ${formatCurrency(totalExpenses)} - Advance ${formatCurrency(advancePaid)}${appliedToPrior > 0 ? ` (less ${formatCurrency(appliedToPrior)} used for previous dues)` : ''}${driverCarryForwardBalance > 0 ? ` - Already in hand ${formatCurrency(driverCarryForwardBalance)}` : ''}${paidSoFar > 0 ? ` - Paid ${formatCurrency(paidSoFar)}` : ''} = Admin / Manager needs to pay ${formatCurrency(balanceToDriver)} to driver`;
+                })()
               : balanceToDriver < 0
-              ? `Advance ${formatCurrency(advancePaid)} - Expenses ${formatCurrency(totalExpenses)} = ${formatCurrency(Math.abs(balanceToDriver))} cash remaining in driver hand for next trips`
+              ? `${driverCarryForwardBalance > 0 ? `Already in hand ${formatCurrency(driverCarryForwardBalance)} + ` : ''}Advance ${formatCurrency(advancePaid)}${appliedToPrior > 0 ? ` (less ${formatCurrency(appliedToPrior)} used for previous dues)` : ''} - Expenses ${formatCurrency(totalExpenses)} = ${formatCurrency(Math.abs(balanceToDriver))} cash remaining in driver hand for next trips`
               : 'Advance received and trip expenses are completely balanced.'}
           </Text>
         </View>

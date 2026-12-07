@@ -7,6 +7,8 @@ export type SettlementAccountCalc = {
   ownerName?: string;
   withoutTripGivenBy?: string;
   withoutTrip: number;
+  /** Label for the withoutTrip line; the ledger passes what the driver held before this trip. */
+  withoutTripLabel?: string;
   priorDeficit: number;
   effectiveAdvance: number;
   ownerApplied: number;
@@ -130,7 +132,7 @@ export function settlementAccountStatementHtml(
     html += row(`· Given by: ${safe(c.advanceGivenBy)}`, '', ' style="color:#1d4ed8;font-size:11px"');
   }
   html += row(
-    'Advance given without trip:',
+    c.withoutTripLabel || 'Advance given without trip:',
     `<span style="color:#c2410c">${formatCurrency(c.withoutTrip)}</span>`,
     ' style="background:#fff7ed"'
   );

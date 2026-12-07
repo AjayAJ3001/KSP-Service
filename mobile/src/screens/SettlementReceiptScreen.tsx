@@ -35,6 +35,7 @@ import {
   downloadSettlementPdf,
 } from '../utils/pdfGenerator';
 import { COLORS, SPACING, RADIUS, SHADOWS } from '../constants/theme';
+import { ledgerOf } from '../utils/settlementMoney';
 
 export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> = ({
   route,
@@ -262,12 +263,14 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
   const goodsWeight = parseFloat(String(trip.goods_weight || 0));
   const freightRate = parseFloat(String(trip.freight_rate || 0));
   const totalFreight = Math.round(parseFloat(String(settlement.total_freight || 0)));
-  const totalExpenses = Math.round(parseFloat(String(settlement.total_expenses || 0)));
+  // Backend driver ledger for this trip (same figures as Settlements, Balance Master and the PDFs).
+  const L = ledgerOf(settlement);
+  const totalExpenses = L ? L.expenses : Math.round(parseFloat(String(settlement.total_expenses || 0)));
   const advancePaid = Math.round(parseFloat(String(settlement.advance_paid || 0)));
   const initialTripAdvance = Math.round(parseFloat(String(settlement.initial_trip_advance || 0)));
   const additionalAdvance = Math.round(parseFloat(String(settlement.additional_advance_paid || 0))) || (initialTripAdvance > 0 ? Math.max(0, advancePaid - initialTripAdvance) : 0);
-  const priorDeficitDeduction = Math.round(parseFloat(String(settlement.prior_deficit_deduction || 0)));
-  const effectiveAdvance = Math.max(0, advancePaid - priorDeficitDeduction);
+  const priorDeficitDeduction = L ? L.applied_to_prior : Math.round(parseFloat(String(settlement.prior_deficit_deduction || 0)));
+  const effectiveAdvance = L ? L.effective_advance : Math.max(0, advancePaid - priorDeficitDeduction);
   const previousDriverBalance = Math.max(0, Math.round(parseFloat(String(settlement.previous_driver_balance || 0))));
   const totalAdvanceAvailable = effectiveAdvance + previousDriverBalance;
 
@@ -276,14 +279,15 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
   const initialSurplus = Math.max(0, totalAdvanceAvailable - totalExpenses);
 
   // Subsequent advance adjustments or cash settlements:
-  const paidAmount = Math.round(parseFloat(String(settlement.paid_amount || 0)));
+  const paidAmount = L ? L.cash_paid : Math.round(parseFloat(String(settlement.paid_amount || 0)));
+  const adjustedLater = L ? L.adjusted_later : 0;
 
   // Net payable remaining for this trip:
-  const payableToDriver = settlement.net_balance_to_driver !== undefined && settlement.net_balance_to_driver !== null
+  const payableToDriver = L ? L.need_to_pay : settlement.net_balance_to_driver !== undefined && settlement.net_balance_to_driver !== null
     ? Math.max(0, Math.round(parseFloat(String(settlement.net_balance_to_driver))))
     : Math.max(0, initialDeficit - paidAmount);
 
-  const balanceInHand = payableToDriver === 0 ? initialSurplus : 0;
+  const balanceInHand = L ? L.in_hand_after : payableToDriver === 0 ? initialSurplus : 0;
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -424,15 +428,15 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
           </View>
 
           {(() => {
-            const tripAdvance = Math.round(Number((settlement as any).manager_advance ?? initialTripAdvance ?? advancePaid));
+            const tripAdvance = L ? L.trip_advance : Math.round(Number((settlement as any).manager_advance ?? initialTripAdvance ?? advancePaid));
             const ownerAdvance = Math.round(Number((settlement as any).owner_given || 0));
-            const leftoverUsed = Math.round(Number((settlement as any).owner_leftover_used || 0));
-            const withoutTrip = Math.max(Math.round(Number((settlement as any).without_trip_advance || 0)), ownerAdvance);
+            const leftoverUsed = L ? 0 : Math.round(Number((settlement as any).owner_leftover_used || 0));
+            const withoutTrip = L ? L.carried_in : Math.max(Math.round(Number((settlement as any).without_trip_advance || 0)), ownerAdvance);
             const ownerName = String((settlement as any).advance_owner_name || '').trim();
             const withoutTripGivenBy = String((settlement as any).without_trip_given_by || '').trim();
             const mode = String(settlement.payment_mode || '').toUpperCase();
-            const isCash = ['CASH', 'UPI', 'BANK_TRANSFER'].includes(mode);
-            const laterAdj = paidAmount > 0 && !isCash;
+            const isCash = L ? paidAmount > 0 : ['CASH', 'UPI', 'BANK_TRANSFER'].includes(mode);
+            const laterAdj = L ? adjustedLater > 0 : paidAmount > 0 && !isCash;
             return (
               <>
                 <View style={styles.finRow}>
@@ -448,10 +452,10 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
                   </View>
                 )}
                 <View style={[styles.finRow, { backgroundColor: '#fff7ed' }]}>
-                  <Text style={[styles.finLabel, { color: '#c2410c' }]}>Advance given without trip</Text>
+                  <Text style={[styles.finLabel, { color: '#c2410c' }]}>{L ? 'Balance in hand before this trip (incl. advance without trip)' : 'Advance given without trip'}</Text>
                   <Text style={[styles.finVal, { color: '#c2410c' }]}>{formatCurrency(withoutTrip)}</Text>
                 </View>
-                {!!(withoutTripGivenBy || ownerName || ownerAdvance > 0) && (
+                {!!(withoutTripGivenBy || (!L && (ownerName || ownerAdvance > 0))) && (
                   <View style={[styles.finRow, { backgroundColor: '#fff7ed' }]}>
                     <Text style={[styles.finLabel, { color: '#c2410c' }]}>
                       · Given by: {withoutTripGivenBy || `Owner${ownerName ? ` — ${ownerName}` : ''}`}
@@ -480,12 +484,12 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
                 {laterAdj && (
                   <View style={styles.finRow}>
                     <Text style={[styles.finLabel, { color: '#c2410c' }]}>Less: Adjusted from later trip advance</Text>
-                    <Text style={[styles.finVal, { color: '#dc2626' }]}>(-) {formatCurrency(paidAmount)}</Text>
+                    <Text style={[styles.finVal, { color: '#dc2626' }]}>(-) {formatCurrency(L ? adjustedLater : paidAmount)}</Text>
                   </View>
                 )}
                 {isCash && paidAmount > 0 && (
                   <View style={styles.finRow}>
-                    <Text style={[styles.finLabel, { color: '#16a34a' }]}>Less: Paid to driver ({mode})</Text>
+                    <Text style={[styles.finLabel, { color: '#16a34a' }]}>Less: Paid to driver ({L && !['CASH', 'UPI', 'BANK_TRANSFER'].includes(mode) ? 'CASH' : mode})</Text>
                     <Text style={[styles.finVal, { color: '#16a34a' }]}>(-) {formatCurrency(paidAmount)}</Text>
                   </View>
                 )}
@@ -512,10 +516,10 @@ export const SettlementReceiptScreen: React.FC<{ route: any; navigation: any }> 
                 </Text>
               </View>
               <Text style={styles.resultAlertBody}>
-                {paidAmount > 0 && settlement.payment_mode !== 'ADJUSTED_ADVANCE'
+                {paidAmount > 0 && (L || settlement.payment_mode !== 'ADJUSTED_ADVANCE')
                   ? `Trip expenses (${formatCurrency(totalExpenses)}) exceeded advance (${formatCurrency(advancePaid)}). ${formatCurrency(paidAmount)} was paid to driver. Remaining balance of ${formatCurrency(payableToDriver)} is payable by office to ${trip.driver_name || 'the driver'}.`
                   : priorDeficitDeduction > 0
-                  ? `Trip advance (${formatCurrency(advancePaid)}) was reduced by ${formatCurrency(priorDeficitDeduction)} to settle previous trip dues. Full trip expenses of ${formatCurrency(totalExpenses)} are payable to ${trip.driver_name || 'the driver'} for this trip.`
+                  ? `Trip advance (${formatCurrency(advancePaid)}) was reduced by ${formatCurrency(priorDeficitDeduction)} to settle previous trip dues. ${formatCurrency(payableToDriver)} is payable to ${trip.driver_name || 'the driver'} for this trip.`
                   : `Trip expenses (${formatCurrency(totalExpenses)}) exceeded advance (${formatCurrency(advancePaid)}). Admin / Head Office will settle ${formatCurrency(payableToDriver)} with ${trip.driver_name || 'the driver'}.`
                 }
               </Text>

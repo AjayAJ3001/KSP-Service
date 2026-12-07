@@ -4,6 +4,21 @@ import { AppError, asyncHandler } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import { createAuditLog } from '../utils/auditLog';
 import { applyOwnerScope, assertOwnerOwner, assertOwnerVehicle, isFleetScoped, isOwnerUser, sqlOwnerVehicleIn } from '../utils/ownerScope';
+import { computeDriverLedgers } from '../utils/driverLedger';
+
+/** Driver money columns come from the single driver ledger (same numbers as Balance Master / Statement). */
+const applyDriverLedger = async (rows: any[]) => {
+  const ledgers = await computeDriverLedgers({ query }, rows.map((r) => Number(r.id)));
+  for (const r of rows) {
+    const led = ledgers.get(Number(r.id));
+    if (!led) continue;
+    r.total_advance_given = Math.round((led.advances + led.cash) * 100) / 100; // money given to the driver, incl. cash paid
+    r.total_expenses_reported = led.expenses;
+    r.driver_balance = led.balance;
+    r.remaining_advance_balance = Math.max(0, led.balance);
+    r.pending_owed_to_driver = led.owed;
+  }
+};
 
 // ===== DRIVERS =====
 export const getDrivers = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -102,6 +117,7 @@ export const getDrivers = asyncHandler(async (req: AuthRequest, res: Response): 
     [...params, limit, offset]
   );
 
+  await applyDriverLedger(result.rows);
   res.json({ success: true, message: 'Drivers retrieved.', data: { items: result.rows, total, page, limit, totalPages: Math.ceil(total / limit) } });
 });
 
@@ -172,6 +188,7 @@ export const getDriverById = asyncHandler(async (req: AuthRequest, res: Response
     [req.params.id]
   );
   if (result.rows.length === 0) throw new AppError('Driver not found.', 404);
+  await applyDriverLedger(result.rows);
   res.json({ success: true, message: 'Driver retrieved.', data: result.rows[0] });
 });
 

@@ -40,6 +40,7 @@ import { useAuth } from '../../context/AuthContext';
 import { COLORS, SPACING, RADIUS, SHADOWS } from '../../constants/theme';
 import { formatDateDMY } from '../../utils/dateUtils';
 import { exportCSV } from '../../utils/exportUtils';
+import { ledgerOf, settlementNeedToPay, settlementInHand } from '../../utils/settlementMoney';
 import {
   downloadReportsPdf,
   shareReportsPdf,
@@ -235,6 +236,28 @@ export const AdminReportsScreen: React.FC<{ navigation: any }> = ({ navigation }
   };
 
   const renderAdvancePaid = (s: any) => {
+    const L = ledgerOf(s);
+    if (L) {
+      // Backend driver ledger: in hand before + (trip advance − prior dues) − expenses.
+      const lrows: { label: string; value: number; color: string; bg: string }[] = [
+        { label: 'Advance with trip', value: L.trip_advance, color: '#1d4ed8', bg: '#eff6ff' },
+      ];
+      if (L.carried_in > 0) lrows.push({ label: 'In hand before trip', value: L.carried_in, color: '#c2410c', bg: '#fff7ed' });
+      if (L.applied_to_prior > 0) lrows.push({ label: 'Less (prior dues)', value: L.applied_to_prior, color: '#c2410c', bg: '#fff7ed' });
+      if (L.cash_paid > 0) lrows.push({ label: 'Settlement paid', value: L.cash_paid, color: '#047857', bg: '#ecfdf5' });
+      if (L.adjusted_later > 0) lrows.push({ label: 'Adjusted from later advance', value: L.adjusted_later, color: '#047857', bg: '#ecfdf5' });
+      if (L.in_hand_after > 0) lrows.push({ label: 'Balance in hand', value: L.in_hand_after, color: '#047857', bg: '#ecfdf5' });
+      return (
+        <View style={styles.advanceStack}>
+          {lrows.map((row) => (
+            <View key={row.label} style={[styles.advanceRow, { backgroundColor: row.bg }]}>
+              <Text style={[styles.advanceLabel, { color: row.color }]}>{row.label}</Text>
+              <Text style={[styles.advanceValue, { color: row.color }]}>{formatCurrency(row.value)}</Text>
+            </View>
+          ))}
+        </View>
+      );
+    }
     const manager = Math.round(parseFloat(String(s.manager_advance ?? s.initial_trip_advance ?? 0)) || 0);
     const leftoverUsed = Math.round(parseFloat(String(s.owner_leftover_used ?? 0)) || 0);
     const ownerAdvance = Math.round(Number(s.owner_given || 0));
@@ -333,8 +356,8 @@ export const AdminReportsScreen: React.FC<{ navigation: any }> = ({ navigation }
           s.total_freight,
           s.total_expenses,
           s.advance_paid,
-          Math.max(0, Number(s.owner_balance || 0) > 0 ? 0 : Number(s.balance_to_driver || 0)),
-          Math.max(0, Number(s.owner_balance || 0)),
+          settlementNeedToPay(s),
+          settlementInHand(s),
           s.settlement_status,
         ]);
         await exportCSV(`KSP_Settlements_Report_${Date.now()}`, headers, rows);
@@ -404,8 +427,8 @@ export const AdminReportsScreen: React.FC<{ navigation: any }> = ({ navigation }
       s.total_freight,
       s.total_expenses,
       s.advance_paid,
-      Math.max(0, Number(s.owner_balance || 0) > 0 ? 0 : Number(s.balance_to_driver || 0)),
-      Math.max(0, Number(s.owner_balance || 0)),
+      settlementNeedToPay(s),
+      settlementInHand(s),
       s.settlement_status,
     ]];
     await exportCSV(`Settlement_Trip_${s.trip_id}`, headers, rows);
@@ -874,9 +897,9 @@ export const AdminReportsScreen: React.FC<{ navigation: any }> = ({ navigation }
                   <Text style={styles.summaryValue}>{settlementData.length}</Text>
                 </View>
                 <View style={styles.summaryItem}>
-                  <Text style={styles.summaryLabel}>Driver Balance</Text>
+                  <Text style={styles.summaryLabel}>Need to Pay</Text>
                   <Text style={[styles.summaryValue, { color: COLORS.accent }]}>
-                    {formatCurrency(settlementData.reduce((acc, s) => acc + (parseFloat(s.balance_to_driver) || 0), 0))}
+                    {formatCurrency(settlementData.reduce((acc, s) => acc + settlementNeedToPay(s), 0))}
                   </Text>
                 </View>
               </>
@@ -1156,9 +1179,9 @@ export const AdminReportsScreen: React.FC<{ navigation: any }> = ({ navigation }
                         <Text style={styles.metricVal}>{formatCurrency(s.total_expenses)}</Text>
                       </View>
                       <View style={styles.cardMetric}>
-                        <Text style={styles.metricLabel}>To Driver</Text>
+                        <Text style={styles.metricLabel}>{settlementInHand(s) > 0 ? 'In Hand' : 'Need to Pay'}</Text>
                         <Text style={[styles.metricVal, { color: COLORS.accentDark }]}>
-                          {formatCurrency(s.balance_to_driver)}
+                          {formatCurrency(settlementInHand(s) > 0 ? settlementInHand(s) : settlementNeedToPay(s))}
                         </Text>
                       </View>
                     </View>

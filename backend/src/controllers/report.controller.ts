@@ -146,11 +146,14 @@ export const getTripReport = asyncHandler(async (req: AuthRequest, res: Response
     const manager = parseFloat(String(row.manager_advance ?? row.advance_paid ?? 0)) || 0;
     const ownerGiven = parseFloat(String(row.owner_given || 0)) || 0;
     const cashPaid = parseFloat(String(row.driver_cash_paid || 0)) || 0;
-    let inHand = Math.max(0, parseFloat(String(row.in_hand ?? row.owner_balance ?? 0)) || 0);
-    let needToPay = Math.max(0, parseFloat(String(row.need_to_pay ?? 0)) || 0);
-    if (cashPaid > 0.5) needToPay = Math.max(0, needToPay - cashPaid);
-    if (needToPay > 0.5) inHand = 0;
-    else if (inHand < 0.5) inHand = Math.max(0, parseFloat(String(row.owner_balance || 0)) || 0);
+    // Driver ledger figures for this trip: need_to_pay is already net of cash paid and later advances.
+    let inHand = row.ledger ? Math.max(0, Number(row.in_hand) || 0) : Math.max(0, parseFloat(String(row.in_hand ?? row.owner_balance ?? 0)) || 0);
+    let needToPay = row.ledger ? row.ledger.need_to_pay : Math.max(0, parseFloat(String(row.need_to_pay ?? 0)) || 0);
+    if (!row.ledger) {
+      if (cashPaid > 0.5) needToPay = Math.max(0, needToPay - cashPaid);
+      if (needToPay > 0.5) inHand = 0;
+      else if (inHand < 0.5) inHand = Math.max(0, parseFloat(String(row.owner_balance || 0)) || 0);
+    }
     let expenseItems = row.expense_items;
     if (typeof expenseItems === 'string') {
       try { expenseItems = JSON.parse(expenseItems); } catch { expenseItems = []; }

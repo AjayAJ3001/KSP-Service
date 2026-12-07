@@ -529,9 +529,9 @@ export const AdminDriverAdvancesScreen: React.FC<{ navigation: any }> = ({ navig
                   </View>
                 )}
                 {adv.driver_balance_in_hand !== undefined && (
-                  <View style={[styles.balanceBadge, { backgroundColor: Number(adv.driver_balance_in_hand) <= 0 ? '#f8fafc' : '#ecfdf5', borderColor: Number(adv.driver_balance_in_hand) <= 0 ? '#e2e8f0' : '#a7f3d0' }]}>
-                    <Text style={[styles.balanceBadgeText, { color: Number(adv.driver_balance_in_hand) <= 0 ? '#64748b' : '#047857' }]}>
-                      In Hand: {formatCurrency(Math.max(0, Number(adv.driver_balance_in_hand)))}
+                  <View style={[styles.balanceBadge, { backgroundColor: Number(adv.driver_balance_in_hand) < 0 ? '#fef2f2' : Number(adv.driver_balance_in_hand) === 0 ? '#f8fafc' : '#ecfdf5', borderColor: Number(adv.driver_balance_in_hand) < 0 ? '#fca5a5' : Number(adv.driver_balance_in_hand) === 0 ? '#e2e8f0' : '#a7f3d0' }]}>
+                    <Text style={[styles.balanceBadgeText, { color: Number(adv.driver_balance_in_hand) < 0 ? '#dc2626' : Number(adv.driver_balance_in_hand) === 0 ? '#64748b' : '#047857' }]}>
+                      {Number(adv.driver_balance_in_hand) < 0 ? 'Need to Pay' : 'In Hand'}: {formatCurrency(Math.abs(Number(adv.driver_balance_in_hand)))}
                     </Text>
                   </View>
                 )}

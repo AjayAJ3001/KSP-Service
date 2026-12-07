@@ -1,4 +1,5 @@
 import { query } from '../config/database';
+import { computeDriverLedgers } from './driverLedger';
 
 export type SuggestedExpense = {
   expense_type: 'LOADING' | 'UNLOADING' | 'DRIVER_BATA' | 'CLEANING_CHARGE';
@@ -105,6 +106,33 @@ const pickUnloadingRate = (
   });
 };
 
+/**
+ * Driver money for one trip's expense screen, from the single driver ledger.
+ *  - carried_in: what the driver already held before this trip (advances without trip, earlier leftovers)
+ *  - applied_to_prior: part of this trip's advance that cleared older dues
+ *  - balance_to_driver: + = office still has to pay the driver for this trip, − = driver keeps this much in hand
+ * For a DRAFT trip the expenses are not in the ledger yet, so it is a preview against what the driver holds now.
+ */
+export async function tripMoneyPreview(trip: { id: number; driver_id: any; status: string; advance_paid: any }, totalExpenses: number) {
+  const advance = money(trip.advance_paid);
+  const fallback = { carried_in: 0, applied_to_prior: 0, trip_advance: advance, cash_paid: 0, adjusted_later: 0, balance_to_driver: totalExpenses - advance };
+  if (!trip.driver_id || trip.status === 'CANCELLED') return fallback;
+  // A draft is previewed as if its slip were generated now, so this matches the slip exactly.
+  const isDraft = trip.status === 'DRAFT';
+  const led = (await computeDriverLedgers({ query }, [trip.driver_id], isDraft ? { previewTripIds: [Number(trip.id)] } : {}))
+    .get(Number(trip.driver_id));
+  const tl = led?.byTrip.get(Number(trip.id));
+  if (!tl || !tl.finalized) return fallback;
+  return {
+    carried_in: Math.max(0, Math.round(tl.previousBalance)),
+    applied_to_prior: Math.round(tl.appliedToPrior),
+    trip_advance: Math.round(tl.advance),
+    cash_paid: Math.round(tl.paidByCash),
+    adjusted_later: Math.round(tl.adjustedFromAdvance),
+    balance_to_driver: tl.shortfall > 0 ? Math.round(tl.owed > 0 ? tl.owed : tl.shortfall) : -Math.round(tl.inHandAfter),
+  };
+}
+
 export async function buildTripExpenseDefaults(tripId: number): Promise<TripExpenseDefaults> {
   const tripRes = await query(
     `SELECT t.id, t.status, t.party_id, t.vehicle_id, t.driver_id, t.route_id, t.unit_id,
@@ -160,21 +188,8 @@ export async function buildTripExpenseDefaults(tripId: number): Promise<TripExpe
        LIMIT 1`,
       [trip.party_id]
     ),
-    query(
-      `SELECT GREATEST(0,
-         COALESCE((SELECT SUM(da.amount) FROM driver_advances da WHERE da.driver_id = $1), 0) +
-         COALESCE((SELECT SUM(oa.amount) FROM owner_advances oa WHERE oa.driver_id = $1), 0) +
-         COALESCE((SELECT SUM(ta.amount) FROM truck_advances ta WHERE ta.driver_id = $1), 0) +
-         COALESCE((SELECT SUM(tr.advance_paid) FROM trips tr WHERE tr.driver_id = $1 AND tr.status NOT IN ('CANCELLED', 'DRAFT') AND NOT EXISTS (SELECT 1 FROM truck_advances ta WHERE ta.trip_id = tr.id)), 0) +
-         COALESCE((SELECT SUM(dsp.amount) FROM driver_settlement_payments dsp JOIN settlements st ON dsp.settlement_id = st.id JOIN trips tr ON st.trip_id = tr.id WHERE tr.driver_id = $1), 0) -
-         COALESCE((
-           SELECT SUM(COALESCE(s.total_expenses, (SELECT SUM(de.amount) FROM driver_expenses de WHERE de.trip_id = t.id), 0))
-           FROM trips t LEFT JOIN settlements s ON s.trip_id = t.id
-           WHERE t.driver_id = $1 AND t.status NOT IN ('CANCELLED', 'DRAFT')
-         ), 0)
-       ) as remaining_advance_balance`,
-      [trip.driver_id]
-    ),
+    // What the driver held before this trip (driver ledger), shown as "previous advance in hand".
+    tripMoneyPreview(trip, 0).then((p) => ({ rows: [{ remaining_advance_balance: p.carried_in }] })),
   ]);
 
   const loading_amount = Math.round(money(trip.goodshed_loading_expense));
@@ -309,14 +324,21 @@ export async function getTripExpensePayload(tripId: number, defaults?: TripExpen
     [tripId]
   );
   const total_expenses = money(totalResult.rows[0].total);
-  const advance_paid = defaults?.advance_paid ?? money((
-    await query(`SELECT advance_paid FROM trips WHERE id = $1`, [tripId])
-  ).rows[0]?.advance_paid);
+  const tripRow = (await query(`SELECT id, driver_id, status, advance_paid FROM trips WHERE id = $1`, [tripId])).rows[0];
+  const advance_paid = defaults?.advance_paid ?? money(tripRow?.advance_paid);
+  const preview = tripRow
+    ? await tripMoneyPreview(tripRow, total_expenses)
+    : { carried_in: 0, applied_to_prior: 0, trip_advance: advance_paid, cash_paid: 0, adjusted_later: 0, balance_to_driver: total_expenses - advance_paid };
   return {
     expenses: result.rows,
     total_expenses,
-    advance_paid,
-    balance_to_driver: total_expenses - advance_paid,
+    advance_paid: preview.trip_advance, // advance given with this trip (driver ledger)
+    carried_in: preview.carried_in,
+    applied_to_prior: preview.applied_to_prior,
+    trip_advance: preview.trip_advance,
+    cash_paid: preview.cash_paid,
+    adjusted_later: preview.adjusted_later,
+    balance_to_driver: preview.balance_to_driver,
     defaults: defaults || (await buildTripExpenseDefaults(tripId)),
   };
 }

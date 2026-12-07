@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { ledgerOf } from '../utils/settlementMoney';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { Link, useNavigate } from 'react-router-dom';
 import {
@@ -212,6 +213,16 @@ const buildAdvanceAdjustmentLinks = (trips: Trip[]): Map<number, AdvanceAdjLink>
       ? Math.max(0, numAmt(t.settlement_paid_amount))
       : 0;
     if (fromNextAmt < 0.5 && paidAdj > 0.5 && next) fromNextAmt = paidAdj;
+    const L = ledgerOf(t);
+    if (L) {
+      // Driver ledger (oldest dues first): this trip's advance may clear several older trips, and its own
+      // shortfall may be cleared by any later advance (with or without a trip), so no single trip is named.
+      map.set(t.id, {
+        toPrior: L.applied_to_prior > 0.5 ? { tripId: 0, amount: L.applied_to_prior } : null,
+        fromNext: L.adjusted_later > 0.5 ? { tripId: 0, amount: L.adjusted_later } : null,
+      });
+      return;
+    }
     map.set(t.id, {
       toPrior: toPriorAmt > 0.5
         ? { tripId: prev?.id || 0, lorry: prev?.lorry_number, amount: toPriorAmt }
@@ -253,8 +264,9 @@ const tripAdvancePaid = (
     color: '#1d4ed8',
     bg: '#eff6ff',
   });
+  const hasLedger = !!(ledgerOf(settlement) || ledgerOf(trip));
   chips.push({
-    label: 'Without trip',
+    label: hasLedger ? 'In hand before trip' : 'Without trip',
     name: ownerLabel,
     amount: stmt.withoutTrip,
     color: '#c2410c',
@@ -298,8 +310,8 @@ const tripAdvancePaid = (
   }
   if (adj?.fromNext && adj.fromNext.amount > 0.5) {
     chips.push({
-      label: 'Advance adjusted from next trip',
-      name: `From Trip #${adj.fromNext.tripId}`,
+      label: adj.fromNext.tripId ? 'Advance adjusted from next trip' : 'Adjusted from later advance',
+      name: adj.fromNext.tripId ? `From Trip #${adj.fromNext.tripId}` : 'From a later advance',
       amount: adj.fromNext.amount,
       color: '#1d4ed8',
       bg: '#eff6ff',
@@ -343,7 +355,9 @@ const settlementAdjNotes = (pay: TripPaymentInfo, adj?: AdvanceAdjLink | null) =
   const notes: string[] = [];
   if (pay.cashPaid > 0.5) notes.push(`Paid ${formatCurrency(pay.cashPaid)}`);
   if (adj?.fromNext && adj.fromNext.amount > 0.5) {
-    notes.push(`Advance adjusted from next Trip #${adj.fromNext.tripId} ${formatCurrency(adj.fromNext.amount)}`);
+    notes.push(adj.fromNext.tripId
+      ? `Advance adjusted from next Trip #${adj.fromNext.tripId} ${formatCurrency(adj.fromNext.amount)}`
+      : `Adjusted from later advance ${formatCurrency(adj.fromNext.amount)}`);
   }
   if (adj?.toPrior && adj.toPrior.amount > 0.5) {
     notes.push(
@@ -474,6 +488,23 @@ const tripStatementCalc = (trip: Trip, advances: DriverAdvance[] = [], alloc?: O
     : Math.max(withoutFromRows, ownerAdvance);
   const leftoverRaw = Math.round(numAmt(hasSettlementSplit ? (settlement as any)?.owner_leftover_used : alloc?.owner_leftover_used));
   const leftoverUsed = leftoverRaw > 0 && (leftoverRaw === ownerAdvance || leftoverRaw === withoutTrip) ? 0 : leftoverRaw;
+  const L = ledgerOf(settlement) || ledgerOf(trip);
+  if (L) {
+    // Backend driver ledger: in hand before trip + (trip advance − prior dues) − expenses → in hand / need to pay.
+    return {
+      manager: L.trip_advance,
+      ownerAdvance: 0,
+      withoutTrip: L.carried_in,
+      leftoverUsed: 0,
+      expenses: L.expenses,
+      inHand: L.in_hand_after,
+      needPay: L.need_to_pay,
+      cashPaid: L.cash_paid,
+      mgrName,
+      ownName,
+      withoutTripGivenBy,
+    };
+  }
   const expenses = Math.round(tripExpenseTotal(trip));
   const pool = manager + withoutTrip + leftoverUsed;
   const payMode = String((settlement as any)?.payment_mode || trip.settlement_payment_mode || '').toUpperCase();
@@ -598,6 +629,31 @@ type TripPaymentInfo = {
 const tripPaymentInfo = (trip: Trip, advances: DriverAdvance[] = [], alloc?: OwnerAlloc, allTrips?: Trip[], settlement?: Settlement): TripPaymentInfo => {
   const settle = String(trip.settlement_status || '').toUpperCase();
   const freight = Math.max(0, numAmt(trip.total_freight));
+  const Lt = ledgerOf(settlement) || ledgerOf(trip);
+  if (Lt) {
+    const payModeL = String(trip.settlement_payment_mode || '');
+    const isAdjustedL = Lt.adjusted_later > 0 || Lt.applied_to_prior > 0;
+    let kind: TripPaymentInfo['driverKind'];
+    let label: string;
+    if (Lt.need_to_pay > 0) { kind = 'need_pay'; label = settle === 'VERIFIED' ? 'Verified · Need to Pay' : 'Need to Pay'; }
+    else if (Lt.in_hand_after > 0) { kind = 'in_hand'; label = isAdjustedL ? 'Adjusted · Cash in Hand' : 'Cash in Hand'; }
+    else { kind = 'settled'; label = Lt.cash_paid > 0 ? 'Settled' : isAdjustedL ? 'Settled · Adjusted' : 'Settled'; }
+    return {
+      driverLabel: label,
+      driverKind: kind,
+      inHand: Lt.in_hand_after,
+      needPay: Lt.need_to_pay,
+      leftover: Lt.need_to_pay > 0 ? -Lt.need_to_pay : Lt.in_hand_after,
+      freight,
+      expenses: Lt.expenses,
+      advance: Lt.trip_advance,
+      adjusted: Lt.applied_to_prior,
+      effectiveAdvance: Lt.effective_advance,
+      cashPaid: Lt.cash_paid,
+      payMode: payModeL,
+      isAdjusted: isAdjustedL,
+    };
+  }
   const expenses = tripExpenseTotal(trip);
   const advance = alloc
     ? numAmt(alloc.manager_advance) + numAmt(alloc.owner_given)
@@ -743,14 +799,14 @@ const buildTripSlipHtml = (trip: Trip, ctx: SlipContext = {}) => {
   const adj = buildAdvanceAdjustmentLinks(ctx.trips || []).get(trip.id);
   const outcomeRows = [
     adj?.toPrior && adj.toPrior.amount > 0.5
-      ? `<div class="totals-row" style="color:#c2410c"><span class="label">Less: given advance used for previous Trip #${adj.toPrior.tripId || ''}${adj.toPrior.lorry ? ` (${adj.toPrior.lorry})` : ''}</span><span class="val">(-) ${formatCurrency(adj.toPrior.amount)}</span></div>
+      ? `<div class="totals-row" style="color:#c2410c"><span class="label">Less: given advance used for ${adj.toPrior.tripId ? `previous Trip #${adj.toPrior.tripId}` : 'previous trip dues'}${adj.toPrior.lorry ? ` (${adj.toPrior.lorry})` : ''}</span><span class="val">(-) ${formatCurrency(adj.toPrior.amount)}</span></div>
          <div class="totals-row"><span class="label">Effective advance after adjustment</span><span class="val">${formatCurrency(pay.effectiveAdvance)}</span></div>`
       : pay.adjusted > 0.5
       ? `<div class="totals-row" style="color:#c2410c"><span class="label">Less: Adjusted to prior dues</span><span class="val">(-) ${formatCurrency(pay.adjusted)}</span></div>
          <div class="totals-row"><span class="label">Effective advance after adjustment</span><span class="val">${formatCurrency(pay.effectiveAdvance)}</span></div>`
       : '',
     adj?.fromNext && adj.fromNext.amount > 0.5
-      ? `<div class="totals-row" style="color:#166534"><span class="label">Adjusted from next Trip #${adj.fromNext.tripId}${adj.fromNext.lorry ? ` (${adj.fromNext.lorry})` : ''} advance</span><span class="val">${formatCurrency(adj.fromNext.amount)}</span></div>`
+      ? `<div class="totals-row" style="color:#166534"><span class="label">${adj.fromNext.tripId ? `Adjusted from next Trip #${adj.fromNext.tripId}${adj.fromNext.lorry ? ` (${adj.fromNext.lorry})` : ''} advance` : 'Adjusted from later advance'}</span><span class="val">${formatCurrency(adj.fromNext.amount)}</span></div>`
       : '',
     `<div class="totals-row"><span class="label">Less: Total expenses</span><span class="val" style="color:#b45309">(-) ${formatCurrency(pay.expenses)}</span></div>`,
     pay.cashPaid > 0.5

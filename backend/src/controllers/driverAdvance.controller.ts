@@ -5,6 +5,7 @@ import { AuthRequest } from '../middleware/auth';
 import { createAuditLog } from '../utils/auditLog';
 import { applyOwnerScope, assertOwnerOwner, assertOwnerVehicle, assertTripInOwnerScope, hasFleetWideAccess, isFleetScoped, isLinkedManager, isOwnerUser, sqlIsCompanyOperator, sqlSelfOrCompany } from '../utils/ownerScope';
 import { attachAdvanceBreakdown, reconcileDriverPendingSettlements } from './settlement.controller';
+import { computeDriverLedgers, getDriverLedger } from '../utils/driverLedger';
 import { assertManagerCanDisburse } from '../utils/managerWallet';
 
 // Helper to resolve advance date preserving local time
@@ -291,7 +292,6 @@ export const getDriverAdvances = asyncHandler(async (req: AuthRequest, res: Resp
                 COALESCE((
                   SELECT SUM(da2.amount) FROM driver_advances da2
                   WHERE da2.driver_id = d.id
-                    AND (da2.trip_id IS NULL OR NOT EXISTS (SELECT 1 FROM truck_advances ta_x WHERE ta_x.trip_id = da2.trip_id))
                 ), 0) +
                 COALESCE((SELECT SUM(oa2.amount) FROM owner_advances oa2 WHERE oa2.driver_id = d.id), 0) +
                 COALESCE((SELECT SUM(ta2.amount) FROM truck_advances ta2 WHERE ta2.driver_id = d.id), 0) +
@@ -339,6 +339,13 @@ export const getDriverAdvances = asyncHandler(async (req: AuthRequest, res: Resp
      LIMIT $${paramIdx} OFFSET $${paramIdx + 1}`,
     [...params, limit, offset]
   );
+
+  // Live balance per driver from the single driver ledger.
+  const advLedgers = await computeDriverLedgers({ query }, result.rows.map((r: any) => Number(r.driver_id)));
+  for (const r of result.rows) {
+    const led = advLedgers.get(Number(r.driver_id));
+    if (led) r.driver_balance_in_hand = led.balance;
+  }
 
   res.json({
     success: true,
@@ -563,7 +570,6 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
           COALESCE((
             SELECT SUM(da.amount) FROM driver_advances da
             WHERE da.driver_id = d.id
-              AND (da.trip_id IS NULL OR NOT EXISTS (SELECT 1 FROM truck_advances ta2 WHERE ta2.trip_id = da.trip_id))
           ), 0) +
           COALESCE((SELECT SUM(oa.amount) FROM owner_advances oa WHERE oa.driver_id = d.id), 0) +
           COALESCE((SELECT SUM(ta.amount) FROM truck_advances ta WHERE ta.driver_id = d.id), 0) +
@@ -885,7 +891,10 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
 
   // Aggregate per-driver: produce one summary row per driver for the master table
   const driverSummaryMap = new Map<number, any>();
+  // Totals and balance come from the single driver ledger (same numbers as Statement, Settlements and Mobile Home).
+  const ledgers = await computeDriverLedgers({ query }, [...rowsByDriver.keys()]);
   for (const [driverId, driverRows] of rowsByDriver) {
+    const led = ledgers.get(Number(driverId));
     // driverRows are already sorted chronologically (oldest → newest)
     const sorted = driverRows;
     const latestRow = sorted[sorted.length - 1];
@@ -899,9 +908,9 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
     // Sum totals across all events for this driver
     const uniqueAdvanceTotal  = parseFloat(sorted[0]?.unique_advance_total || 0);
     const uniqueExpenseTotal  = parseFloat(sorted[0]?.overall_expense_total || 0);
-    const totalAdvanceGiven   = uniqueAdvanceTotal || sorted.reduce((s: number, r: any) => s + (parseFloat(r.total_advance_given) || 0), 0);
+    const totalAdvanceGiven   = led ? led.advances : uniqueAdvanceTotal || sorted.reduce((s: number, r: any) => s + (parseFloat(r.total_advance_given) || 0), 0);
     const totalTripAdvUsed    = sorted.reduce((s: number, r: any) => s + (parseFloat(r.total_trip_advance_used) || 0), 0);
-    const totalExpenses       = uniqueExpenseTotal || sorted.reduce((s: number, r: any) => s + (parseFloat(r.total_expenses_reported) || 0), 0);
+    const totalExpenses       = led ? led.expenses : uniqueExpenseTotal || sorted.reduce((s: number, r: any) => s + (parseFloat(r.total_expenses_reported) || 0), 0);
     const totalAdvCount       = sorted.reduce((s: number, r: any) => s + (parseInt(r.advance_count) || 0), 0);
     const totalTripCount      = tripRows.length;
     const loadingExp          = sorted.reduce((s: number, r: any) => s + (parseFloat(r.loading_expense) || 0), 0);
@@ -912,7 +921,7 @@ export const getDriverAdvancesSummary = asyncHandler(async (req: AuthRequest, re
     const settlementNet       = sorted.reduce((s: number, r: any) => s + (parseFloat(r.settlement_net_balance) || 0), 0);
 
     // Unique advances − expenses + settlement payments. Positive = cash with driver, negative = office owes driver.
-    const dbOverallBalance = parseFloat(sorted[0]?.overall_balance_in_hand || 0);
+    const dbOverallBalance = led ? led.balance : parseFloat(sorted[0]?.overall_balance_in_hand || 0);
     const finalNetBalInHand = Math.max(0, Math.round(dbOverallBalance * 100) / 100);
     const finalNetNeedToPay = Math.max(0, Math.round(-dbOverallBalance * 100) / 100);
     const finalPrevInHand = 0;
@@ -1264,6 +1273,9 @@ export const updateDriverAdvance = asyncHandler(async (req: AuthRequest, res: Re
     [id]
   );
 
+  for (const dId of new Set([existing.rows[0].driver_id, driver_id || existing.rows[0].driver_id])) {
+    await reconcileDriverPendingSettlements(Number(dId), null, req.user?.id);
+  }
   await createAuditLog(req.user?.id, 'UPDATE_DRIVER_ADVANCE', 'DRIVER_ADVANCES', id, {
     old: existing.rows[0],
     new: result.rows[0],
@@ -1289,6 +1301,7 @@ export const deleteDriverAdvance = asyncHandler(async (req: AuthRequest, res: Re
   }
 
   await query('DELETE FROM driver_advances WHERE id = $1', [id]);
+  await reconcileDriverPendingSettlements(existing.rows[0].driver_id, null, req.user?.id);
   await createAuditLog(req.user?.id, 'DELETE_DRIVER_ADVANCE', 'DRIVER_ADVANCES', id, existing.rows[0]);
 
   res.json({
@@ -1588,14 +1601,13 @@ export const getDriverStatement = asyncHandler(async (req: AuthRequest, res: Res
     tripStatementParams
   );
 
-  // Totals
-  const totalAdvanceGiven = advancesRes.rows.reduce((sum, r) => sum + parseFloat(r.amount || 0), 0);
-  const totalExpenses = tripsWithBreakdown.reduce((sum, r) => sum + parseFloat(r.total_expenses || 0), 0);
-  const totalSettledPaid = settlementPaymentsRes.rows
-    .filter((r) => r.payment_mode !== 'ADJUSTED_ADVANCE')
-    .reduce((sum, r) => sum + parseFloat(r.amount || 0), 0);
-
-  const balanceInManagerHand = (totalAdvanceGiven + totalSettledPaid) - totalExpenses;
+  // Totals: the driver's whole ledger (every giver), so every role sees the same balance as the Balance Master.
+  // The lists below stay limited to what this login may see.
+  const ledger = await getDriverLedger({ query }, driverId);
+  const totalAdvanceGiven = ledger.advances;
+  const totalExpenses = ledger.expenses;
+  const totalSettledPaid = ledger.cash;
+  const balanceInManagerHand = ledger.balance;
 
   // Advance breakdown by who given (Manager vs Owner)
   const managerAdvanceTotal = advancesRes.rows

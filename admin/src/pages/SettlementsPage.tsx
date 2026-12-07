@@ -1,4 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import {
+  ledgerOf, settlementNet, sumDriversInHand, settlementNeedToPay, settlementInHand, settlementTripAdvance,
+  settlementPriorApplied, settlementCarriedIn, settlementCashPaid, settlementAdjustedLater, settlementExpenses,
+} from '../utils/settlementMoney';
 import { useSearchParams } from 'react-router-dom';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import * as XLSX from 'xlsx';
@@ -209,18 +213,18 @@ export const SettlementsPage: React.FC = () => {
       const totalCount = items.length;
       const totalWeight = items.reduce((sum, s) => sum + Number(s.goods_weight || 0), 0);
       const totalFreight = items.reduce((sum, s) => sum + Number(s.total_freight || 0), 0);
-      const totalAdvance = items.reduce((sum, s) => {
-          const manager = Number(s.manager_advance ?? s.initial_trip_advance ?? 0);
-          const leftover = Number(s.owner_leftover_used ?? 0);
-          return sum + (manager > 0 ? manager : leftover);
-        }, 0);
-      const totalExpenses = items.reduce((sum, s) => sum + Number(s.total_expenses || 0), 0);
+      // Every money column comes from the backend driver ledger (same as the slip and Balance Master).
+      const totalAdvance = items.reduce((sum, s) => sum + settlementTripAdvance(s), 0);
+      const totalExpenses = items.reduce((sum, s) => sum + settlementExpenseBreakdown(s).total, 0);
       const totalLoading = items.reduce((sum, s) => sum + settlementExpenseBreakdown(s).loading, 0);
       const totalUnloading = items.reduce((sum, s) => sum + settlementExpenseBreakdown(s).unloading, 0);
-      const totalBalance = items.reduce((sum, s) => sum + Number(s.balance_to_driver || 0), 0);
-      const totalPaid = items.reduce((sum, s) => sum + Number(s.paid_amount || 0), 0);
+      const totalPrior = items.reduce((sum, s) => sum + settlementPriorApplied(s), 0);
+      const totalPaid = items.reduce((sum, s) => sum + settlementCashPaid(s), 0);
+      const totalAdjusted = items.reduce((sum, s) => sum + settlementAdjustedLater(s), 0);
+      const totalNeed = items.reduce((sum, s) => sum + settlementNeedToPay(s), 0);
+      // In hand carries into the next trip, so only each driver's latest settlement counts toward the total.
+      const totalInHandX = sumDriversInHand(items, settlementInHand);
 
-      // Format data rows for executive Excel sheet
       const excelRows: any[] = items.map((s) => {
         const exp = settlementExpenseBreakdown(s);
         return {
@@ -237,20 +241,19 @@ export const SettlementsPage: React.FC = () => {
         'Goods Weight (MT)': Number(s.goods_weight || 0),
         'Freight Rate (Rs)': Number(s.freight_rate || 0),
         'Total Freight (Rs)': Number(s.total_freight || 0),
-        'Advance Paid (Rs)': (Number(s.manager_advance ?? s.initial_trip_advance ?? 0) > 0
-          ? Number(s.manager_advance ?? s.initial_trip_advance ?? 0)
-          : Number(s.owner_leftover_used ?? 0)),
-        'Prior Advance in Hand (Rs)': Number(s.previous_driver_balance || 0),
+        'Advance with Trip (Rs)': settlementTripAdvance(s),
+        'Balance in Hand Before Trip (Rs)': settlementCarriedIn(s),
+        'Used for Prior Dues (Rs)': settlementPriorApplied(s),
         'Loading (Rs)': exp.loading,
         'Unloading (Rs)': exp.unloading,
         'Full Expenses (Rs)': exp.total,
-        'Already in Hand Taken (Rs)': Number(s.previous_driver_balance || 0) > 0 ? Math.min(Number(s.previous_driver_balance || 0), Math.max(0, Number(s.total_expenses || 0) - Number(s.initial_trip_advance ?? 0))) : 0,
-        'Balance Need to Pay (Rs)': (s.net_balance_to_driver !== undefined && Number(s.net_balance_to_driver) > 0) ? Number(s.net_balance_to_driver) : Number(s.balance_to_driver || 0),
-        'Balance in Driver Hand (Rs)': (s.net_balance_to_driver !== undefined && Number(s.net_balance_to_driver) < 0) ? Math.abs(Number(s.net_balance_to_driver)) : 0,
+        'Cash Paid to Driver (Rs)': settlementCashPaid(s),
+        'Adjusted from Later Advance (Rs)': settlementAdjustedLater(s),
+        'Balance Need to Pay (Rs)': settlementNeedToPay(s),
+        'Balance in Driver Hand (Rs)': settlementInHand(s),
         'Settlement Status': s.settlement_status,
         'Payment Mode': s.payment_mode || '-',
         'Payment Date': s.payment_date ? s.payment_date.slice(0, 10) : '-',
-        'Paid Amount (Rs)': Number(s.paid_amount || 0),
         'Reference No / UTR': s.reference_no || '-',
         'Settled By': s.settled_by_name || '-',
         'Notes': s.notes || '-',
@@ -258,64 +261,23 @@ export const SettlementsPage: React.FC = () => {
       };
       });
 
-      // Add a blank separator row
-      excelRows.push({
-        'Settlement ID': '',
-        'Trip ID': '',
-        'Trip Date': '',
-        'Lorry Number': '',
-        'Truck Owner': '',
-        'Driver Name': '',
-        'Driver Mobile': '',
-        'Party Name': '',
-        'From Location': '',
-        'To Location': '',
-        'Goods Weight (MT)': '',
-        'Freight Rate (Rs)': '',
-        'Total Freight (Rs)': '',
-        'Advance Paid (Rs)': '',
-        'Loading (Rs)': '',
-        'Unloading (Rs)': '',
-        'Full Expenses (Rs)': '',
-        'Balance Payable (Rs)': '',
-        'Settlement Status': '',
-        'Payment Mode': '',
-        'Payment Date': '',
-        'Paid Amount (Rs)': '',
-        'Reference No / UTR': '',
-        'Settled By': '',
-        'Notes': '',
-        'Created At': '',
-      } as any);
-
-      // Add Grand Total row with Total Settlements Count prominently included
+      excelRows.push({} as any);
       excelRows.push({
         'Settlement ID': 'TOTAL SUMMARY',
         'Trip ID': `Total Count: ${totalCount}`,
-        'Trip Date': `Count: ${totalCount} Settlements`,
-        'Lorry Number': `Count: ${totalCount}`,
-        'Truck Owner': '',
-        'Driver Name': '',
-        'Driver Mobile': '',
-        'Party Name': '',
-        'From Location': '',
-        'To Location': '',
         'Goods Weight (MT)': Number(totalWeight.toFixed(3)),
-        'Freight Rate (Rs)': '',
         'Total Freight (Rs)': Number(totalFreight.toFixed(2)),
-        'Advance Paid (Rs)': Number(totalAdvance.toFixed(2)),
-        'Loading (Rs)': Number(totalLoading.toFixed(2)),
-        'Unloading (Rs)': Number(totalUnloading.toFixed(2)),
-        'Full Expenses (Rs)': Number(totalExpenses.toFixed(2)),
-        'Balance Payable (Rs)': Number(totalBalance.toFixed(2)),
+        'Advance with Trip (Rs)': totalAdvance,
+        'Balance in Hand Before Trip (Rs)': '',
+        'Used for Prior Dues (Rs)': totalPrior,
+        'Loading (Rs)': totalLoading,
+        'Unloading (Rs)': totalUnloading,
+        'Full Expenses (Rs)': totalExpenses,
+        'Cash Paid to Driver (Rs)': totalPaid,
+        'Adjusted from Later Advance (Rs)': totalAdjusted,
+        'Balance Need to Pay (Rs)': totalNeed,
+        'Balance in Driver Hand (Rs)': totalInHandX,
         'Settlement Status': `Total: ${totalCount} Settlements`,
-        'Payment Mode': '',
-        'Payment Date': '',
-        'Paid Amount (Rs)': Number(totalPaid.toFixed(2)),
-        'Reference No / UTR': '',
-        'Settled By': '',
-        'Notes': '',
-        'Created At': '',
       } as any);
 
       // Generate Worksheet
@@ -336,15 +298,19 @@ export const SettlementsPage: React.FC = () => {
         { wch: 18 }, // Goods Weight
         { wch: 16 }, // Freight Rate
         { wch: 18 }, // Total Freight
-        { wch: 18 }, // Advance Paid
+        { wch: 18 }, // Advance with Trip
+        { wch: 22 }, // Balance in Hand Before Trip
+        { wch: 18 }, // Used for Prior Dues
         { wch: 16 }, // Loading
         { wch: 16 }, // Unloading
         { wch: 18 }, // Full Expenses
-        { wch: 20 }, // Balance Payable
+        { wch: 18 }, // Cash Paid
+        { wch: 22 }, // Adjusted from Later Advance
+        { wch: 20 }, // Need to Pay
+        { wch: 20 }, // In Hand
         { wch: 22 }, // Status
         { wch: 15 }, // Payment Mode
         { wch: 15 }, // Payment Date
-        { wch: 16 }, // Paid Amount
         { wch: 22 }, // Reference No
         { wch: 20 }, // Settled By
         { wch: 25 }, // Notes
@@ -365,12 +331,15 @@ export const SettlementsPage: React.FC = () => {
         { 'Summary Field': 'TOTAL SETTLEMENTS COUNT', 'Value': `${totalCount} Settlements` },
         { 'Summary Field': 'Total Goods Weight', 'Value': `${totalWeight.toFixed(3)} MT` },
         { 'Summary Field': 'Total Freight Amount', 'Value': `₹${totalFreight.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
-        { 'Summary Field': 'Total Advance Paid to Driver', 'Value': `₹${totalAdvance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
+        { 'Summary Field': 'Total Advance Given with Trips', 'Value': `₹${totalAdvance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
         { 'Summary Field': 'Total Loading Expenses', 'Value': `₹${totalLoading.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
         { 'Summary Field': 'Total Unloading Expenses', 'Value': `₹${totalUnloading.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
         { 'Summary Field': 'Total Full Trip Expenses', 'Value': `₹${totalExpenses.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
-        { 'Summary Field': 'Total Balance Payable to Driver', 'Value': `₹${totalBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
-        { 'Summary Field': 'Total Paid Amount', 'Value': `₹${totalPaid.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
+        { 'Summary Field': 'Total Advance Used for Prior Dues', 'Value': `₹${totalPrior.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
+        { 'Summary Field': 'Total Cash Paid to Driver', 'Value': `₹${totalPaid.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
+        { 'Summary Field': 'Total Adjusted from Later Advance', 'Value': `₹${totalAdjusted.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
+        { 'Summary Field': 'Total Balance Need to Pay to Driver', 'Value': `₹${totalNeed.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
+        { 'Summary Field': 'Total Balance in Drivers Hand (latest trip per driver)', 'Value': `₹${totalInHandX.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
         { 'Summary Field': 'Status Filter', 'Value': statusFilter || 'All' },
         { 'Summary Field': 'Lorry Filter', 'Value': selectedTruck || 'All' },
         { 'Summary Field': 'Truck Owner Filter', 'Value': selectedOwner || 'All' },
@@ -410,7 +379,7 @@ export const SettlementsPage: React.FC = () => {
         totals: {
           freight: totalFreight,
           expenses: totalExpenses,
-          balance: totalBalance,
+          balance: totalNeed,
           paid: totalPaid,
         }
       };
@@ -468,17 +437,14 @@ export const SettlementsPage: React.FC = () => {
       const totalCount = items.length;
       const totalWeight = items.reduce((sum, s) => sum + Number(s.goods_weight || 0), 0);
       const totalFreight = items.reduce((sum, s) => sum + Number(s.total_freight || 0), 0);
-      const totalAdvance = items.reduce((sum, s) => {
-          const manager = Number(s.manager_advance ?? s.initial_trip_advance ?? 0);
-          const leftover = Number(s.owner_leftover_used ?? 0);
-          return sum + (manager > 0 ? manager : leftover);
-        }, 0);
-      const totalExpenses = items.reduce((sum, s) => sum + Number(s.total_expenses || 0), 0);
+      const totalAdvance = items.reduce((sum, s) => sum + settlementTripAdvance(s), 0);
+      const totalExpenses = items.reduce((sum, s) => sum + settlementExpenseBreakdown(s).total, 0);
       const totalLoading = items.reduce((sum, s) => sum + settlementExpenseBreakdown(s).loading, 0);
       const totalUnloading = items.reduce((sum, s) => sum + settlementExpenseBreakdown(s).unloading, 0);
       const totalNeedToPay = items.reduce((sum, s) => sum + settlementOutcome(s).needToPay, 0);
-      const totalInHand = items.reduce((sum, s) => sum + settlementOutcome(s).inHand, 0);
-      const totalPaid = items.reduce((sum, s) => sum + Number(s.paid_amount || 0), 0);
+      // In hand carries into the next trip, so only each driver's latest settlement counts toward the total.
+      const totalInHand = sumDriversInHand(items, (s) => settlementOutcome(s).inHand);
+      const totalPaid = items.reduce((sum, s) => sum + settlementCashPaid(s), 0);
 
       const selectedTruck = vehicleFilter ? vehicles.find((v) => String(v.id) === String(vehicleFilter))?.lorry_number : 'All';
       const selectedOwner = ownerFilter ? owners.find((o) => String(o.id) === String(ownerFilter))?.name : 'All';
@@ -579,19 +545,17 @@ export const SettlementsPage: React.FC = () => {
           <td>${s.to_location || s.from_location || '-'}</td>
           <td class="num">${Number(s.total_freight || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
           <td class="num">${(() => {
-            const manager = Number(s.manager_advance ?? s.initial_trip_advance ?? 0);
-            const leftover = Number(s.owner_leftover_used ?? 0);
-            const adv = manager > 0 ? manager : leftover;
-            const ownerBal = Number(s.owner_balance ?? 0);
-            const ownerAdv = Number(s.owner_given || 0);
-            const leftoverOnly = leftover > 0 && ownerAdv <= 0 && manager <= 0;
-            const ownName = String(s.advance_owner_name || '').trim();
-            const ownAdvLabel = ownName ? `Owner Advance (${ownName})` : 'Owner Advance';
-            const ownBalLabel = ownName ? `Advance Balance in Hand (${ownName})` : 'Advance Balance in Hand';
-            const lessAmt = Number(s.owner_applied || 0);
-            const priorDeficit = Number(s.prior_deficit_deduction || 0);
+            // Driver ledger: with trip, in hand before, used for prior dues, left in hand after this trip.
             const giver = String(s.advance_given_by_name || '').trim();
-            return `<div style="font-size:9px;color:#1d4ed8">Advance: ₹${manager.toLocaleString('en-IN')}${giver ? ` · ${giver}` : ''}</div>${!leftoverOnly && ownerAdv > 0 ? `<div style="font-size:9px;color:#6d28d9">${ownAdvLabel}: ₹${ownerAdv.toLocaleString('en-IN')}</div>` : ''}${priorDeficit > 0 ? `<div style="font-size:9px;color:#c2410c">Less (prior dues): ₹${priorDeficit.toLocaleString('en-IN')}</div>` : ''}${!leftoverOnly && lessAmt > 0 ? `<div style="font-size:9px;color:#c2410c">Less: ₹${lessAmt.toLocaleString('en-IN')}</div>` : ''}${ownerBal > 0 ? `<div style="font-size:9px;color:#047857">${ownBalLabel}: ₹${ownerBal.toLocaleString('en-IN')}</div>` : ''}${leftoverOnly ? `<div style="font-size:9px;color:#047857">${ownBalLabel}: ₹${leftover.toLocaleString('en-IN')}</div>` : ''}${s.settled_by_name ? `<div style="font-size:9px;color:#15803d">Settled by: ${s.settled_by_name}</div>` : ''}`;
+            const line = (color: string, label: string, v: number) => `<div style="font-size:9px;color:${color}">${label}: ₹${v.toLocaleString('en-IN')}</div>`;
+            const carried = settlementCarriedIn(s);
+            const prior = settlementPriorApplied(s);
+            const inHandAfter = settlementInHand(s);
+            return `<div style="font-size:9px;color:#1d4ed8">With trip: ₹${settlementTripAdvance(s).toLocaleString('en-IN')}${giver ? ` · ${giver}` : ''}</div>`
+              + (carried > 0 ? line('#c2410c', 'In hand before trip', carried) : '')
+              + (prior > 0 ? line('#c2410c', 'Used for prior dues', prior) : '')
+              + (inHandAfter > 0 ? line('#047857', 'Balance in hand', inHandAfter) : '')
+              + (s.settled_by_name ? `<div style="font-size:9px;color:#15803d">Settled by: ${s.settled_by_name}</div>` : '');
           })()}</td>
           <td class="num" style="color:#b45309">${(() => {
             const exp = settlementExpenseBreakdown(s);
@@ -613,7 +577,7 @@ export const SettlementsPage: React.FC = () => {
             const o = settlementOutcome(s);
             return `₹${o.inHand.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
           })()}</td>
-          <td class="num">${Number(s.paid_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
+          <td class="num">${settlementCashPaid(s).toLocaleString('en-IN', { minimumFractionDigits: 2 })}${settlementAdjustedLater(s) > 0 ? `<div style="font-size:9px;color:#047857">Adjusted later: ₹${settlementAdjustedLater(s).toLocaleString('en-IN')}</div>` : ''}</td>
           <td class="center"><span class="badge ${badgeClass}">${s.settlement_status}</span></td>
         </tr>
         `;
@@ -770,39 +734,42 @@ export const SettlementsPage: React.FC = () => {
     const withoutTrip = Math.max(0, Math.round(Number(s.without_trip_advance || 0)), ownerAdvance);
     const leftoverUsed = leftoverRaw > 0 && (leftoverRaw === ownerAdvance || leftoverRaw === withoutTrip) ? 0 : leftoverRaw;
     const withTrip = tripAdvance;
-    return {
+    const base = {
       expenses, tripAdvance, ownerAdvance, ownerApplied, leftoverUsed, ownerBalance,
       priorDeficit, effectiveAdvance, paidAmount, isCashDisbursement, laterAdvanceAdjusted,
+      adjustedLater: laterAdvanceAdjusted ? paidAmount : 0,
       needToPay, inHand, ownerName, withoutTripGivenBy, mode, advanceGivenBy, settledBy, tripStartedBy, withoutTrip, withTrip,
+    };
+    const L = ledgerOf(s);
+    if (!L) return base;
+    // Backend ledger: these lines always add up to Need to Pay / Balance in Hand.
+    return {
+      ...base,
+      expenses: L.expenses,
+      tripAdvance: L.trip_advance,
+      withTrip: L.trip_advance,
+      priorDeficit: L.applied_to_prior,
+      effectiveAdvance: L.effective_advance,
+      withoutTrip: L.carried_in,
+      ownerAdvance: 0,
+      ownerApplied: 0,
+      leftoverUsed: 0,
+      ownerBalance: L.in_hand_after,
+      paidAmount: L.cash_paid,
+      isCashDisbursement: L.cash_paid > 0,
+      laterAdvanceAdjusted: L.adjusted_later > 0,
+      adjustedLater: L.adjusted_later,
+      needToPay: L.need_to_pay,
+      inHand: L.in_hand_after,
     };
   };
 
-  const getNetBalance = (s: Settlement) => {
-    const expenses = Math.round(Number(s.total_expenses || 0));
-    const managerGiven = Math.round(Number(s.manager_advance ?? s.initial_trip_advance ?? 0));
-    const priorDeficit = Math.round(Number(s.prior_deficit_deduction || 0));
-    const manager = (s as any).effective_manager_advance != null
-      ? Math.round(Number((s as any).effective_manager_advance))
-      : Math.max(0, managerGiven - priorDeficit);
-    const ownerGiven = Math.round(Number(s.owner_given || 0));
-    const leftoverUsed = Math.round(Number(s.owner_leftover_used || 0));
-    const withoutTrip = Math.max(0, Math.round(Number(s.without_trip_advance || 0)), ownerGiven);
-    const leftoverIsSameAsWithoutTrip = leftoverUsed > 0 && (leftoverUsed === ownerGiven || leftoverUsed === withoutTrip);
-    const priorInHand = leftoverIsSameAsWithoutTrip ? 0 : leftoverUsed > 0
-      ? leftoverUsed
-      : Math.round(Number(s.previous_driver_balance || 0));
-    const cashPaid = s.payment_mode !== 'ADJUSTED_ADVANCE' ? Math.round(Number(s.paid_amount || 0)) : 0;
-    const totalAdvance = manager + withoutTrip + priorInHand;
-    const remaining = totalAdvance - expenses;
-    if (remaining > 0) return -remaining;
-    return Math.max(0, expenses - totalAdvance - cashPaid);
-  };
+  // + = still to pay the driver for this trip, − = driver holds this much after it (backend driver ledger).
+  const getNetBalance = (s: Settlement) => settlementNet(s);
 
-  const getTripAdvancePaid = (s: Settlement) => {
-    const manager = Math.round(parseFloat(String(s.manager_advance ?? s.initial_trip_advance ?? 0)) || 0);
-    const leftoverUsed = Math.round(parseFloat(String(s.owner_leftover_used ?? 0)) || 0);
-    return manager > 0 ? manager : leftoverUsed;
-  };
+  // A newer advance automatically pays a trip's dues (driver ledger, oldest first), so a trip that is
+  // still owed means the driver holds nothing to adjust it from: it can only be paid in cash.
+  const isCoveredByAdvance = (_s: Settlement) => false;
 
   const openPayModal = (settlement: Settlement) => {
     setPayTarget(settlement);
@@ -824,14 +791,14 @@ export const SettlementsPage: React.FC = () => {
 
   const handleSettleFromAdvance = async (settlement: Settlement) => {
     const netBal = getNetBalance(settlement);
+    if (netBal > 0) {
+      alert(`Driver is still owed ₹${netBal.toLocaleString('en-IN')} for Trip #${settlement.trip_id}. Record a cash / UPI / bank payment instead.`);
+      return;
+    }
     const surplus = Math.abs(netBal);
-    const driverCurrentBal = parseFloat(String(settlement.driver_current_balance ?? 0));
-    const isCoveredByAdvance = netBal > 0 && driverCurrentBal >= 0;
-
-    const msg = isCoveredByAdvance
-      ? `Settle Trip #${settlement.trip_id} by adjusting ₹${netBal.toLocaleString('en-IN')} pending dues from driver advance balance?\n\nDriver currently holds ₹${driverCurrentBal.toLocaleString('en-IN')} advance balance.\nNo cash payout required.`
-      : surplus > 0
-      ? `Settle Trip #${settlement.trip_id} by deducting ₹${Number(settlement.total_expenses).toLocaleString('en-IN')} expenses from driver advance balance?\n\nDriver holds ₹${surplus.toLocaleString('en-IN')} remaining advance in hand.\nNo cash payout will be made.`
+    const expenses = settlementExpenses(settlement);
+    const msg = surplus > 0
+      ? `Settle Trip #${settlement.trip_id} by deducting ₹${expenses.toLocaleString('en-IN')} expenses from driver advance balance?\n\nDriver holds ₹${surplus.toLocaleString('en-IN')} remaining advance in hand.\nNo cash payout will be made.`
       : `Settle Trip #${settlement.trip_id} by deducting expenses from driver advance balance?\nNo cash payout required.`;
     
     if (!window.confirm(msg)) {
@@ -842,10 +809,8 @@ export const SettlementsPage: React.FC = () => {
       await settlementService.settlePayment(settlement.id, {
         payment_mode: 'ADJUSTED_ADVANCE' as any,
         payment_date: new Date().toISOString().split('T')[0],
-        paid_amount: isCoveredByAdvance ? netBal : 0,
-        notes: isCoveredByAdvance
-          ? `Pending dues of ₹${netBal.toFixed(2)} adjusted and settled from driver advance balance.`
-          : `Trip expenses of ₹${Number(settlement.total_expenses).toFixed(2)} deducted from driver advance balance. Remaining driver advance: ₹${surplus.toFixed(2)}.`,
+        paid_amount: 0,
+        notes: `Trip expenses of ₹${expenses.toFixed(2)} deducted from driver advance balance. Remaining driver advance: ₹${surplus.toFixed(2)}.`,
       });
       loadSettlements();
     } catch (err: any) {
@@ -925,13 +890,10 @@ export const SettlementsPage: React.FC = () => {
     const payDate = s.payment_date ? formatDateDMY(s.payment_date) : '';
     const netPayable = getNetBalance(s);
     const { needToPay, inHand } = settlementOutcome(s);
-    const priorDeficitDeduction = Math.round(parseFloat(String(s.prior_deficit_deduction || 0)));
-    const initialTripAdvance = Math.round(parseFloat(String(s.initial_trip_advance || 0)));
-    const advancePaid = initialTripAdvance;
-    const additionalAdvance = 0;
+    const priorDeficitDeduction = settlementPriorApplied(s);
+    const advancePaid = settlementTripAdvance(s);
     const effectiveAdvance = Math.max(0, advancePaid - priorDeficitDeduction);
-    const totalExpenses = Math.round(parseFloat(String(s.total_expenses || 0)));
-    const paidAmount = Math.round(parseFloat(String(s.paid_amount || 0)));
+    const paidAmount = settlementCashPaid(s);
 
     const expenseBreak = settlementExpenseBreakdown(s);
     const expenseRows = expenseBreak.rows.map((item, idx) => `
@@ -1283,7 +1245,7 @@ export const SettlementsPage: React.FC = () => {
         if (c.advanceGivenBy) {
           html += row(`· Given by: ${c.advanceGivenBy}`, '', ' style="color:#1d4ed8;font-size:11px"');
         }
-        html += row('Advance given without trip:', `<span style="color:#c2410c">${formatCurrency(c.withoutTrip)}</span>`, ' style="background:#fff7ed"');
+        html += row('Balance in hand before this trip (incl. advance without trip):', `<span style="color:#c2410c">${formatCurrency(c.withoutTrip)}</span>`, ' style="background:#fff7ed"');
         if (c.ownerName || c.ownerAdvance > 0) {
           html += row(`· Given by: Owner${c.ownerName ? ` — ${c.ownerName}` : ''}`, '', ' style="background:#fff7ed;color:#c2410c;font-size:11px"');
         }
@@ -1298,7 +1260,7 @@ export const SettlementsPage: React.FC = () => {
           html += row('Less: Previous surplus used on this trip:', `<span style="color:#c2410c">(-) ${formatCurrency(c.leftoverUsed)}</span>`, ' style="background:#fff7ed;color:#c2410c"');
         }
         if (c.laterAdvanceAdjusted) {
-          html += row('Less: Adjusted from later trip advance:', `<span style="color:#c2410c">(-) ${formatCurrency(c.paidAmount)}</span>`, ' style="background:#fff7ed;color:#c2410c"');
+          html += row('Less: Adjusted from later advance:', `<span style="color:#c2410c">(-) ${formatCurrency(c.adjustedLater)}</span>`, ' style="background:#fff7ed;color:#c2410c"');
         }
         if (c.isCashDisbursement && c.paidAmount > 0) {
           html += row(`Less: Paid to Driver (${c.mode})${c.settledBy ? ` — settled by ${c.settledBy}` : ''}:`, `<span style="color:#16a34a">(-) ${formatCurrency(c.paidAmount)}</span>`, ' style="background:#f0fdf4;color:#15803d"');
@@ -1313,13 +1275,13 @@ export const SettlementsPage: React.FC = () => {
 
     ${priorDeficitDeduction > 0 ? `
     <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; padding: 8px 12px; margin-bottom: 14px; font-size: 11px; color: #92400e; line-height: 1.45;">
-      <strong>⚠ Advance Adjustment Notice:</strong> Trip advance of ${formatCurrency(advancePaid)} was reduced by <strong>${formatCurrency(priorDeficitDeduction)}</strong> to settle prior trip dues. Effective advance available for this trip was ${formatCurrency(effectiveAdvance)}. Full trip expenses of ${formatCurrency(totalExpenses)} are payable to driver for this trip.
+      <strong>⚠ Advance Adjustment Notice:</strong> Trip advance of ${formatCurrency(advancePaid)} was reduced by <strong>${formatCurrency(priorDeficitDeduction)}</strong> to settle prior trip dues. Effective advance available for this trip was ${formatCurrency(effectiveAdvance)}.
     </div>
     ` : ''}
 
     ${getSlipCalc(s).laterAdvanceAdjusted ? `
     <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; padding: 8px 12px; margin-bottom: 14px; font-size: 11px; color: #92400e; line-height: 1.45;">
-      <strong>✔ Later Trip Advance Adjustment:</strong> <strong>${formatCurrency(getSlipCalc(s).paidAmount)}</strong> from a later trip advance was applied to this trip's pending dues. Remaining need to pay: <strong>${formatCurrency(needToPay)}</strong>.
+      <strong>✔ Later Trip Advance Adjustment:</strong> <strong>${formatCurrency(getSlipCalc(s).adjustedLater)}</strong> from a later advance was applied to this trip's pending dues. Remaining need to pay: <strong>${formatCurrency(needToPay)}</strong>.
     </div>
     ` : ''}
     ${getSlipCalc(s).isCashDisbursement && paidAmount > 0 ? `
@@ -1333,8 +1295,8 @@ export const SettlementsPage: React.FC = () => {
         <div class="discharge-title">✔ ${s.payment_mode === 'ADJUSTED_ADVANCE' ? 'OFFICIAL ADVANCE ADJUSTMENT RECORD' : 'OFFICIAL DISBURSEMENT RECEIPT'}</div>
         <div style="line-height: 1.6;">
           ${s.payment_mode === 'ADJUSTED_ADVANCE'
-            ? `Status: <strong>Trip Expenses (${formatCurrency(s.total_expenses)}) Adjusted from Driver Advance</strong> · Driver holds <strong>₹${Math.abs(netPayable).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong> advance remaining in hand`
-            : `Paid Amount: <strong>${formatCurrency(s.paid_amount || netPayable)}</strong> via <strong>${s.payment_mode}</strong>`}
+            ? `Status: <strong>Trip Expenses (${formatCurrency(settlementExpenses(s))}) Adjusted from Driver Advance</strong> · Driver holds <strong>₹${inHand.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong> advance remaining in hand`
+            : `Paid Amount: <strong>${formatCurrency(paidAmount)}</strong> via <strong>${s.payment_mode}</strong>`}
           ${s.payment_date ? ` · Settled on <strong>${formatDateDMY(s.payment_date)}</strong>` : ''}
           ${s.reference_no ? ` · Ref/UTR: <strong>${s.reference_no}</strong>` : ''}
           ${s.advance_given_by_name ? ` · Advance given by: <strong>${s.advance_given_by_name}</strong>` : ''}
@@ -1600,6 +1562,30 @@ export const SettlementsPage: React.FC = () => {
     {
       header: 'Advance',
       render: (s) => {
+        const L = ledgerOf(s);
+        if (L) {
+          const giverL = advanceGiverText(s);
+          const byL = String((s as any).without_trip_given_by || '').trim();
+          const lrows: { label: string; value: number; color: string; bg: string; sub?: string }[] = [
+            { label: 'With trip', value: L.trip_advance, color: '#1d4ed8', bg: '#eff6ff', sub: giverL || undefined },
+          ];
+          if (L.carried_in > 0) lrows.push({ label: 'In hand before trip', value: L.carried_in, color: '#c2410c', bg: '#fff7ed', sub: byL ? `Without trip: ${byL}` : undefined });
+          if (L.applied_to_prior > 0) lrows.push({ label: 'Used for prior dues', value: L.applied_to_prior, color: '#c2410c', bg: '#fff7ed' });
+          if (L.in_hand_after > 0) lrows.push({ label: 'Balance in hand', value: L.in_hand_after, color: '#047857', bg: '#ecfdf5' });
+          return (
+            <div className="adv-stack">
+              {lrows.map((row) => (
+                <div key={row.label} className="adv-chip" style={{ background: row.bg, flexDirection: 'column', alignItems: 'flex-start', gap: 1 }} title={row.sub || row.label}>
+                  <div style={{ display: 'flex', width: '100%', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
+                    <span style={{ fontSize: '10px', fontWeight: 700, color: row.color }}>{row.label}</span>
+                    <span style={{ fontSize: '11px', fontWeight: 800, color: row.color, whiteSpace: 'nowrap' }}>{formatCurrency(row.value)}</span>
+                  </div>
+                  {row.sub ? <span style={{ fontSize: '9px', fontWeight: 700, color: row.color, lineHeight: 1.25 }}>{row.sub}</span> : null}
+                </div>
+              ))}
+            </div>
+          );
+        }
         const manager = Math.round(parseFloat(String(s.manager_advance ?? s.initial_trip_advance ?? 0)) || 0);
         const leftoverUsed = Math.round(parseFloat(String(s.owner_leftover_used ?? s.previous_driver_balance ?? 0)) || 0);
         const ownerAdvance = Math.round(Number(s.owner_given || 0));
@@ -1659,9 +1645,8 @@ export const SettlementsPage: React.FC = () => {
       render: (s) => {
         const netBal = getNetBalance(s);
         const isSettled = s.settlement_status === 'SETTLED';
-        const paidAmt = parseFloat(String(s.paid_amount || 0));
-        const driverCurrentBalance = parseFloat(String(s.driver_current_balance ?? 0));
-        const isCoveredByAdvance = !isSettled && netBal > 0 && driverCurrentBalance >= 0;
+        const paidAmt = s.payment_mode === 'ADJUSTED_ADVANCE' ? settlementAdjustedLater(s) : settlementCashPaid(s);
+        const isCovered = !isSettled && isCoveredByAdvance(s);
 
         if (isSettled) {
           const by = settledByText(s);
@@ -1701,7 +1686,7 @@ export const SettlementsPage: React.FC = () => {
           );
         }
 
-        if (isCoveredByAdvance) {
+        if (isCovered) {
           return (
             <div>
               <strong style={{ color: '#059669', fontSize: '12.5px' }}>{formatCurrency(netBal)}</strong>
@@ -1749,10 +1734,9 @@ export const SettlementsPage: React.FC = () => {
       render: (s) => {
         const netBal = getNetBalance(s);
         const isSettled = s.settlement_status === 'SETTLED';
-        const driverCurrentBal = parseFloat(String(s.driver_current_balance ?? 0));
-        const isCoveredByAdvance = !isSettled && netBal > 0 && driverCurrentBal >= 0;
+        const isCovered = !isSettled && netBal > 0 && isCoveredByAdvance(s);
 
-        if (isCoveredByAdvance) {
+        if (isCovered) {
           return (
             <span
               style={{
@@ -1814,10 +1798,9 @@ export const SettlementsPage: React.FC = () => {
           </button>
           {(s.settlement_status === 'PENDING' || s.settlement_status === 'VERIFIED') && (() => {
             const netBal = getNetBalance(s);
-            const driverCurrentBal = parseFloat(String(s.driver_current_balance ?? 0));
-            const isCoveredByAdvance = netBal > 0 && driverCurrentBal >= 0;
+            const isCovered = netBal > 0 && isCoveredByAdvance(s);
 
-            if (netBal > 0 && !isCoveredByAdvance) {
+            if (netBal > 0 && !isCovered) {
               return (
                 <button
                   onClick={() => openPayModal(s)}
@@ -1833,8 +1816,8 @@ export const SettlementsPage: React.FC = () => {
               <button
                 onClick={() => handleSettleFromAdvance(s)}
                 className="btn btn-sm"
-                title={isCoveredByAdvance ? 'Amount covered by driver advance — click to settle' : 'Settle (Adjusted from Driver Advance Balance)'}
-                style={{ background: isCoveredByAdvance ? '#059669' : '#2563eb', color: '#fff', border: 'none', borderRadius: '6px', padding: '4px 8px', display: 'flex', alignItems: 'center', gap: '3px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                title={isCovered ? 'Amount covered by driver advance — click to settle' : 'Settle (Adjusted from Driver Advance Balance)'}
+                style={{ background: isCovered ? '#059669' : '#2563eb', color: '#fff', border: 'none', borderRadius: '6px', padding: '4px 8px', display: 'flex', alignItems: 'center', gap: '3px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap' }}
               >
                 <CheckCircle size={12} /> Settle
               </button>
@@ -2573,7 +2556,7 @@ export const SettlementsPage: React.FC = () => {
               <div style={{ border: '1.5px solid #0f172a', background: '#fafafa', marginBottom: '14px', borderRadius: '4px', overflow: 'hidden' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 14px', fontSize: '12px', borderBottom: '1px solid #e2e8f0' }}>
                   <span>Total Driver Expenses Incurred:</span>
-                  <strong style={{ color: '#b45309' }}>{formatCurrency(selectedSettlement.total_expenses)}</strong>
+                  <strong style={{ color: '#b45309' }}>{formatCurrency(settlementExpenses(selectedSettlement))}</strong>
                 </div>
                 {(() => {
                   const c = getSlipCalc(selectedSettlement);
@@ -2600,7 +2583,7 @@ export const SettlementsPage: React.FC = () => {
                           · Given by: {c.advanceGivenBy}
                         </div>
                       )}
-                      {row('Advance given without trip:', c.withoutTrip, { bg: '#fff7ed', color: '#c2410c' })}
+                      {row('Balance in hand before this trip (incl. advance without trip):', c.withoutTrip, { bg: '#fff7ed', color: '#c2410c' })}
                       {!!(c.withoutTripGivenBy || c.ownerName || c.ownerAdvance > 0) && (
                         <div style={{ padding: '2px 14px 7px', fontSize: 11, fontWeight: 700, color: '#c2410c', background: '#fff7ed' }}>
                           · Given by: {c.withoutTripGivenBy || `Owner${c.ownerName ? ` — ${c.ownerName}` : ''}`}
@@ -2610,7 +2593,7 @@ export const SettlementsPage: React.FC = () => {
                       {c.priorDeficit > 0 && row('Effective Advance Available for This Trip:', c.effectiveAdvance, { bg: '#f8fafc', color: '#0f172a', bold: true })}
                       {c.ownerApplied > 0 && row('Less: Owner advance used on this trip:', c.ownerApplied, { bg: '#fff7ed', color: '#c2410c', minus: true })}
                       {c.leftoverUsed > 0 && c.priorDeficit <= 0 && row('Less: Previous surplus used on this trip:', c.leftoverUsed, { bg: '#fff7ed', color: '#c2410c', minus: true })}
-                      {c.laterAdvanceAdjusted && row('Less: Adjusted from later trip advance:', c.paidAmount, { bg: '#fff7ed', color: '#c2410c', minus: true })}
+                      {c.laterAdvanceAdjusted && row('Less: Adjusted from later advance:', c.adjustedLater, { bg: '#fff7ed', color: '#c2410c', minus: true })}
                       {c.isCashDisbursement && c.paidAmount > 0 && row(`Less: Paid to Driver (${c.mode})${c.settledBy ? ` — settled by ${c.settledBy}` : ''}:`, c.paidAmount, { bg: '#f0fdf4', color: '#15803d', minus: true })}
                       {c.needToPay > 0 && row('Need to Pay:', c.needToPay, { bg: '#fef2f2', color: '#b91c1c', bold: true })}
                       {row('Balance in Hand:', c.inHand, { bg: '#ecfdf5', color: '#047857', bold: true })}
@@ -2619,7 +2602,7 @@ export const SettlementsPage: React.FC = () => {
                 })()}
               </div>
 
-              {Number(selectedSettlement.prior_deficit_deduction || 0) > 0 && (
+              {settlementPriorApplied(selectedSettlement) > 0 && (
                 <div style={{
                   background: '#fffbeb',
                   border: '1px solid #fde68a',
@@ -2630,7 +2613,7 @@ export const SettlementsPage: React.FC = () => {
                   color: '#92400e',
                   lineHeight: 1.45,
                 }}>
-                  <strong>⚠ Advance Adjustment Notice:</strong> This trip's advance of {formatCurrency(selectedSettlement.manager_advance ?? selectedSettlement.initial_trip_advance ?? selectedSettlement.advance_paid)} was applied to prior trip dues ({formatCurrency(selectedSettlement.prior_deficit_deduction || 0)}). Effective advance for this trip is {formatCurrency(Math.max(0, Number(selectedSettlement.manager_advance ?? selectedSettlement.initial_trip_advance ?? 0) - Number(selectedSettlement.prior_deficit_deduction || 0)))}. This trip's expenses of {formatCurrency(selectedSettlement.total_expenses)} are payable to the driver.
+                  <strong>⚠ Advance Adjustment Notice:</strong> This trip's advance of {formatCurrency(settlementTripAdvance(selectedSettlement))} was applied to prior trip dues ({formatCurrency(settlementPriorApplied(selectedSettlement))}). Effective advance for this trip is {formatCurrency(Math.max(0, settlementTripAdvance(selectedSettlement) - settlementPriorApplied(selectedSettlement)))}.
                 </div>
               )}
 
@@ -2645,11 +2628,11 @@ export const SettlementsPage: React.FC = () => {
                   color: '#92400e',
                   lineHeight: 1.45,
                 }}>
-                  <strong>✔ Later Trip Advance Adjustment:</strong> <strong>{formatCurrency(getSlipCalc(selectedSettlement).paidAmount)}</strong> from a later trip advance was applied to this trip's pending dues. Remaining need to pay: <strong>{formatCurrency(settlementOutcome(selectedSettlement).needToPay)}</strong>.
+                  <strong>✔ Later Trip Advance Adjustment:</strong> <strong>{formatCurrency(getSlipCalc(selectedSettlement).adjustedLater)}</strong> from a later advance was applied to this trip's pending dues. Remaining need to pay: <strong>{formatCurrency(settlementOutcome(selectedSettlement).needToPay)}</strong>.
                 </div>
               )}
 
-              {getSlipCalc(selectedSettlement).isCashDisbursement && Number(selectedSettlement.paid_amount || 0) > 0 && (
+              {getSlipCalc(selectedSettlement).isCashDisbursement && settlementCashPaid(selectedSettlement) > 0 && (
                 <div style={{
                   background: '#f0fdf4',
                   border: '1px solid #bbf7d0',
@@ -2660,7 +2643,7 @@ export const SettlementsPage: React.FC = () => {
                   color: '#166534',
                   lineHeight: 1.45,
                 }}>
-                  <strong>✔ Payment Recorded:</strong> <strong>{formatCurrency(selectedSettlement.paid_amount || 0)}</strong> paid to driver via {selectedSettlement.payment_mode}{selectedSettlement.settled_by_name ? <> by <strong>{selectedSettlement.settled_by_name}</strong></> : null}. Remaining balance payable to driver: <strong>{formatCurrency(settlementOutcome(selectedSettlement).needToPay)}</strong>.
+                  <strong>✔ Payment Recorded:</strong> <strong>{formatCurrency(settlementCashPaid(selectedSettlement))}</strong> paid to driver via {selectedSettlement.payment_mode}{selectedSettlement.settled_by_name ? <> by <strong>{selectedSettlement.settled_by_name}</strong></> : null}. Remaining balance payable to driver: <strong>{formatCurrency(settlementOutcome(selectedSettlement).needToPay)}</strong>.
                 </div>
               )}
 
@@ -2688,7 +2671,7 @@ export const SettlementsPage: React.FC = () => {
                       ✔ Official Disbursement Receipt
                     </div>
                     <div style={{ lineHeight: 1.5, marginTop: '2px' }}>
-                      Paid Amount: <strong>{formatCurrency(selectedSettlement.paid_amount || selectedSettlement.balance_to_driver)}</strong> via <strong>{selectedSettlement.payment_mode}</strong>
+                      Paid Amount: <strong>{formatCurrency(settlementCashPaid(selectedSettlement))}</strong> via <strong>{selectedSettlement.payment_mode}</strong>
                       {selectedSettlement.payment_date && ` · Paid on ${formatDateDMY(selectedSettlement.payment_date)}`}
                       {selectedSettlement.reference_no && ` · Ref/UTR: ${selectedSettlement.reference_no}`}
                       {selectedSettlement.advance_given_by_name && ` · Advance given by: ${selectedSettlement.advance_given_by_name}`}

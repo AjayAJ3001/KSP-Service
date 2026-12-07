@@ -425,10 +425,11 @@ export const createTruckAdvance = asyncHandler(async (req: AuthRequest, res: Res
  */
 export const deleteTruckAdvance = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
-  const existing = await query('SELECT id, amount FROM truck_advances WHERE id = $1', [id]);
+  const existing = await query('SELECT id, amount, driver_id FROM truck_advances WHERE id = $1', [id]);
   if (existing.rows.length === 0) throw new AppError('Truck advance record not found.', 404);
 
   await query('DELETE FROM truck_advances WHERE id = $1', [id]);
+  if (existing.rows[0].driver_id) await reconcileDriverPendingSettlements(existing.rows[0].driver_id, null, req.user?.id);
   await createAuditLog(req.user?.id, 'DELETE_TRUCK_ADVANCE', 'TRUCK_ADVANCES', id, existing.rows[0]);
   res.json({ success: true, message: 'Truck advance deleted successfully.' });
 });

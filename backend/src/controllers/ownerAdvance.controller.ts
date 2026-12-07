@@ -441,6 +441,9 @@ export const updateOwnerAdvance = asyncHandler(async (req: AuthRequest, res: Res
   if (finalRecipientType === 'DRIVER' && finalDriverId) {
     await reconcileDriverPendingSettlements(finalDriverId, null, req.user?.id);
   }
+  if (existing.rows[0].driver_id && Number(existing.rows[0].driver_id) !== Number(finalDriverId)) {
+    await reconcileDriverPendingSettlements(existing.rows[0].driver_id, null, req.user?.id);
+  }
 
   const fullRow = await query(
     `SELECT oa.*,
@@ -465,10 +468,11 @@ export const updateOwnerAdvance = asyncHandler(async (req: AuthRequest, res: Res
 
 export const deleteOwnerAdvance = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   const { id } = req.params;
-  const existing = await query('SELECT id, amount FROM owner_advances WHERE id = $1', [id]);
+  const existing = await query('SELECT id, amount, driver_id FROM owner_advances WHERE id = $1', [id]);
   if (existing.rows.length === 0) throw new AppError('Owner advance record not found.', 404);
 
   await query('DELETE FROM owner_advances WHERE id = $1', [id]);
+  if (existing.rows[0].driver_id) await reconcileDriverPendingSettlements(existing.rows[0].driver_id, null, req.user?.id);
   await createAuditLog(req.user?.id, 'DELETE_OWNER_ADVANCE', 'OWNER_ADVANCES', id, existing.rows[0]);
   res.json({ success: true, message: 'Owner advance deleted successfully.' });
 });

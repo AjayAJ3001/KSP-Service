@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { ledgerOf } from '../utils/settlementMoney';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { Link } from 'react-router-dom';
 import {
@@ -819,12 +820,16 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
         rb = Math.max(0, rawAfter);
       });
       const tripRows: any[] = trips.map((t, i) => {
-        const balBefore = balBeforeMap.get(t.id) ?? 0;
-        const balAfter = balMap.get(t.id) ?? 0;
-        const needToPay = needToPayMap.get(t.id) ?? 0;
-        const adv = parseFloat(String(t.advance_paid || 0));
-        const exp = parseFloat(String(t.total_expenses || 0));
-        const taken = balBefore > 0 ? Math.min(balBefore, Math.max(0, exp - adv)) : 0;
+        // Backend driver ledger per trip (oldest dues first, cash and later advances included).
+        const L = ledgerOf(t);
+        const balBefore = L ? L.carried_in : balBeforeMap.get(t.id) ?? 0;
+        const balAfter = L ? L.in_hand_after : balMap.get(t.id) ?? 0;
+        const needToPay = L ? L.need_to_pay : needToPayMap.get(t.id) ?? 0;
+        const adv = L ? L.trip_advance : parseFloat(String(t.advance_paid || 0));
+        const exp = L ? L.expenses : parseFloat(String(t.total_expenses || 0));
+        const taken = L
+          ? Math.min(L.carried_in, Math.max(0, L.expenses - L.effective_advance))
+          : balBefore > 0 ? Math.min(balBefore, Math.max(0, exp - adv)) : 0;
         const isSettled = (t as any).settlement_status === 'SETTLED';
         return {
           'S.No': i + 1,
@@ -838,8 +843,11 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
           'Total Freight (₹)': parseFloat(String(t.total_freight || 0)),
           'Prior In Hand (₹)': balBefore,
           'Advance Paid (₹)': adv,
+          'Used for Prior Dues (₹)': L ? L.applied_to_prior : 0,
           'Trip Expenses (₹)': exp,
           'Already in Hand Taken (₹)': taken,
+          'Cash Paid (₹)': L ? L.cash_paid : 0,
+          'Adjusted from Later Advance (₹)': L ? L.adjusted_later : 0,
           'Driver Balance (₹)': needToPay > 0 ? (isSettled ? `Paid: ₹${needToPay.toFixed(2)}` : `Need to Pay: ₹${needToPay.toFixed(2)}`) : `In Hand: ₹${balAfter.toFixed(2)}`,
           'Status': isSettled ? 'Settled' : (t as any).settlement_status === 'PENDING' ? 'Settlement Pending' : (t as any).settlement_status === 'VERIFIED' ? 'Verified (Pending)' : (balAfter > 0 ? 'Cash in Hand' : 'Settled'),
         };
@@ -849,9 +857,11 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
         'S.No': 'TOTAL', 'Trip ID': `${trips.length} Trips`, 'Trip Date': '', 'Driver Name': '',
         'Vehicle / Lorry': '', 'Party': '', 'Route': '', 'Goods Weight': '',
         'Total Freight (₹)': trips.reduce((s, t) => s + (parseFloat(String(t.total_freight || 0)) || 0), 0),
-        'Advance Paid (₹)': trips.reduce((s, t) => s + (parseFloat(String(t.advance_paid || 0)) || 0), 0),
-        'Trip Expenses (₹)': trips.reduce((s, t) => s + (parseFloat(String(t.total_expenses || 0)) || 0), 0),
-        'Driver Balance (₹)': sortedTrips.length > 0 ? (balMap.get(sortedTrips[sortedTrips.length - 1]?.id) ?? 0) : 0,
+        'Advance Paid (₹)': trips.reduce((s, t) => s + (ledgerOf(t)?.trip_advance ?? (parseFloat(String(t.advance_paid || 0)) || 0)), 0),
+        'Trip Expenses (₹)': trips.reduce((s, t) => s + (ledgerOf(t)?.expenses ?? (parseFloat(String(t.total_expenses || 0)) || 0)), 0),
+        // Driver's balance now (+ in hand, − office owes), from the ledger when available.
+        'Driver Balance (₹)': (trips.find((t: any) => t.driver_current_balance != null) as any)?.driver_current_balance
+          ?? (sortedTrips.length > 0 ? (balMap.get(sortedTrips[sortedTrips.length - 1]?.id) ?? 0) : 0),
         'Status': '',
       });
       const ws = XLSX.utils.json_to_sheet(tripRows);
@@ -1310,12 +1320,13 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
     try {
       setDownloadingExcelTripId(t.id);
       const freight = parseFloat(String(t.total_freight)) || 0;
-      const advance = parseFloat(String(t.advance_paid)) || 0;
-      const expenses = parseFloat(String(t.total_expenses ?? 0)) || 0;
-      const prevInHand = parseFloat(String(t.previous_driver_balance || 0));
-      const priorDeficitDeduction = parseFloat(String((t as any).prior_deficit_deduction || 0));
+      const L = ledgerOf(t); // backend driver ledger figures for this trip, when available
+      const advance = L ? L.trip_advance : parseFloat(String(t.advance_paid)) || 0;
+      const expenses = L ? L.expenses : parseFloat(String(t.total_expenses ?? 0)) || 0;
+      const prevInHand = L ? L.carried_in : parseFloat(String(t.previous_driver_balance || 0));
+      const priorDeficitDeduction = L ? L.applied_to_prior : parseFloat(String((t as any).prior_deficit_deduction || 0));
       const effectiveAdvance = Math.max(0, advance - priorDeficitDeduction);
-      const paidAmt = parseFloat(String((t as any).settlement_paid_amount || (t as any).paid_amount || 0));
+      const paidAmt = L ? L.adjusted_later : parseFloat(String((t as any).settlement_paid_amount || (t as any).paid_amount || 0));
       const isSettled = (t as any).settlement_status === 'SETTLED';
 
       let needToPay = 0;
@@ -1338,6 +1349,8 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
           balInHand = effectiveAdvance - expenses;
         }
       }
+
+      if (L) { needToPay = L.need_to_pay; balInHand = L.in_hand_after; }
 
       const rows: any[] = [
         { Detail: 'TRIP ID',                    Value: `TRIP-${t.id}` },
@@ -1384,11 +1397,12 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
       const html2canvas = (await import('html2canvas')).default;
 
       const freight = parseFloat(String(t.total_freight)) || 0;
-      const advance = parseFloat(String(t.advance_paid)) || 0;
-      const expenses = parseFloat(String(t.total_expenses ?? 0)) || 0;
-      const priorDeficitDeduction = parseFloat(String((t as any).prior_deficit_deduction || 0));
+      const L = ledgerOf(t); // backend driver ledger figures for this trip, when available
+      const advance = L ? L.trip_advance : parseFloat(String(t.advance_paid)) || 0;
+      const expenses = L ? L.expenses : parseFloat(String(t.total_expenses ?? 0)) || 0;
+      const priorDeficitDeduction = L ? L.applied_to_prior : parseFloat(String((t as any).prior_deficit_deduction || 0));
       const effectiveAdvance = Math.max(0, advance - priorDeficitDeduction);
-      const paidAmt = parseFloat(String((t as any).settlement_paid_amount || (t as any).paid_amount || 0));
+      const paidAmt = L ? L.adjusted_later : parseFloat(String((t as any).settlement_paid_amount || (t as any).paid_amount || 0));
       const sStatus: string = (t as any).settlement_status || t.status || 'PENDING';
       const isSettledTrip = sStatus === 'SETTLED';
 
@@ -1417,6 +1431,8 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
           balInHand = effectiveAdvance - expenses;
         }
       }
+
+      if (L) { needToPay = L.need_to_pay; balInHand = L.in_hand_after; }
 
       const freightRate = parseFloat(String(t.freight_rate || 0));
       const settlementStatus = sStatus;
@@ -3204,6 +3220,8 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
                                                   }
                                                 }
 
+                                                const TL = ledgerOf(t); // backend driver ledger for this trip
+                                                if (TL) { tripNeedToPay = TL.need_to_pay; tripBalInHand = TL.in_hand_after; }
                                                 balanceById.set(t.id, tripBalInHand);
                                                 netToPayById.set(t.id, tripNeedToPay);
                                               });
@@ -3213,9 +3231,9 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
                                                 const tripNetToPay = netToPayById.get(t.id) ?? 0;
                                                 const sStatus = (t as any).settlement_status;
                                                 const isSettled = sStatus === 'SETTLED';
-                                                const adv = parseFloat(String(t.advance_paid || 0));
-                                                const priorDeduction = parseFloat(String((t as any).prior_deficit_deduction || 0));
-                                                const paidAmt = parseFloat(String((t as any).settlement_paid_amount || 0));
+                                                const RL = ledgerOf(t);
+                                                const priorDeduction = RL ? RL.applied_to_prior : parseFloat(String((t as any).prior_deficit_deduction || 0));
+                                                const paidAmt = RL ? RL.cash_paid : parseFloat(String((t as any).settlement_paid_amount || 0));
                                                 const settlementPayMode = (t as any).settlement_payment_mode;
                                                 const additionalAdv = parseFloat(String((t as any).additional_advance_paid || 0));
                                                 const initialAdv = parseFloat(String((t as any).initial_trip_advance || t.advance_paid || 0));
@@ -3251,7 +3269,12 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
                                                         {formatCurrency(t.total_freight)}
                                                       </td>
                                                       <td style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 700, color: '#b45309' }}>
-                                                        <div>{formatCurrency(t.advance_paid)}</div>
+                                                        <div>{formatCurrency(RL ? RL.trip_advance : t.advance_paid)}</div>
+                                                        {RL && RL.carried_in > 0 ? (
+                                                          <div style={{ fontSize: '10px', color: '#c2410c', fontWeight: 700, background: '#fff7ed', padding: '1px 5px', borderRadius: '3px', marginTop: '2px', display: 'inline-block', whiteSpace: 'nowrap' }}>
+                                                            In hand before: {formatCurrency(RL.carried_in)}
+                                                          </div>
+                                                        ) : null}
                                                         {additionalAdv > 0 ? (
                                                           <div style={{ fontSize: '10px', color: '#7c3aed', fontWeight: 700, background: '#f5f3ff', padding: '1px 5px', borderRadius: '3px', marginTop: '2px', display: 'inline-block', whiteSpace: 'nowrap' }}>
                                                             Mgr: {formatCurrency(initialAdv)} + Own: {formatCurrency(additionalAdv)}
@@ -3266,7 +3289,7 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
                                                             ↩ Prior Deficit: {formatCurrency(priorDeduction)}
                                                           </div>
                                                         )}
-                                                        {paidAmt > 0 && settlementPayMode !== 'ADJUSTED_ADVANCE' && (
+                                                        {paidAmt > 0 && (RL || settlementPayMode !== 'ADJUSTED_ADVANCE') && (
                                                           <div style={{ fontSize: '10px', color: '#16a34a', fontWeight: 700, background: '#dcfce7', padding: '1px 5px', borderRadius: '3px', marginTop: '2px', display: 'inline-block', whiteSpace: 'nowrap' }}>
                                                             ✓ Settled: {formatCurrency(paidAmt)}
                                                           </div>
@@ -3444,7 +3467,7 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
                                                 {formatCurrency(details.trips.reduce((acc, x) => acc + (parseFloat(String(x.total_freight)) || 0), 0))}
                                               </td>
                                               <td style={{ padding: '8px 12px', textAlign: 'right', color: '#b45309' }}>
-                                                {formatCurrency(details.trips.reduce((acc, x) => acc + (parseFloat(String(x.advance_paid)) || 0), 0))}
+                                                {formatCurrency(details.trips.reduce((acc, x) => acc + (ledgerOf(x)?.trip_advance ?? (parseFloat(String(x.advance_paid)) || 0)), 0))}
                                               </td>
                                               <td style={{ padding: '8px 12px', textAlign: 'right', color: '#dc2626' }}>
                                                 {formatCurrency(details.trips.reduce((acc, x) => acc + (parseFloat(String(x.total_expenses ?? 0)) || 0), 0))}
@@ -3453,7 +3476,14 @@ export const DriverAdvancesPage: React.FC<{ embedded?: boolean; initialView?: 'l
                                                 {(() => {
                                                   let totalNetToPay = 0;
                                                   let totalBalInHand = 0;
-                                                  details.trips.forEach((t: Trip) => {
+                                                  // The driver's balance from the ledger (all trips + advances without trip).
+                                                  // Adding each trip's "in hand" would count the same cash once per trip.
+                                                  const withBal = details.trips.find((t: any) => t.driver_current_balance != null) as any;
+                                                  if (withBal) {
+                                                    const bal = Math.round(Number(withBal.driver_current_balance) || 0);
+                                                    totalNetToPay = bal < 0 ? -bal : 0;
+                                                    totalBalInHand = bal > 0 ? bal : 0;
+                                                  } else details.trips.forEach((t: Trip) => {
                                                     const adv = parseFloat(String(t.advance_paid || 0));
                                                     const exp = parseFloat(String(t.total_expenses ?? 0)) || 0;
                                                     const priorDeduction = parseFloat(String((t as any).prior_deficit_deduction || 0));

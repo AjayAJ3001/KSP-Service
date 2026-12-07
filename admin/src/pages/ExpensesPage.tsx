@@ -230,7 +230,7 @@ export const ExpensesPage: React.FC = () => {
                   {formatCurrency(Math.abs(balanceToDriver))}
                 </div>
                 <div className="stat-label">
-                  {balanceToDriver >= 0 ? 'Net Balance to Pay Driver' : 'Driver Advance Return Due'}
+                  {balanceToDriver >= 0 ? 'Need to Pay Driver (this trip)' : 'Balance in Driver Hand'}
                 </div>
               </div>
             </div>
