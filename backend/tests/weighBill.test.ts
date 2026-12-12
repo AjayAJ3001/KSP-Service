@@ -2,7 +2,7 @@
  * Weighment bill parser checks on OCR-style text (made-up numbers, real layouts).
  * Run: npm run test:weighbill
  */
-import { OCR_PASS_SEPARATOR, parseWeighBillText } from '../src/utils/parseWeighBill';
+import { OCR_PASS_SEPARATOR, matchWeighBillToTrip, nameAppearsOnBill, parseWeighBillText } from '../src/utils/parseWeighBill';
 
 let passed = 0;
 let failed = 0;
@@ -95,6 +95,18 @@ check('screenshot -> null', parseWeighBillText(screenshot).goods_weight, null);
 // 8. Sideways garbage with random large numbers must not produce a weight.
 const garbage = ['1A 0SL°L2 + AD pan@23ay', '25352 18 44120', '(On)38e10US [ SSX] IN 0SLLT'].join('\n');
 check('garbage -> null', parseWeighBillText(garbage).goods_weight, null);
+
+// 9. Party names with OCR slips (KRISH] for KRISHI) still match; a different company does not.
+const krishiOcr = 'TO KRISH] NUTRITION COMPANY PRIVATE LIMITED';
+check('KRISH] matches KRISHI', nameAppearsOnBill('KRISHI NUTRITION COMPANY', [krishiOcr]), true);
+check('KR1SHI matches KRISHI', nameAppearsOnBill('KRISHI NUTRITION COMPANY', ['KR1SHI NUTRITION COMPANY']), true);
+check('KRISHL (one slip) matches KRISHI', nameAppearsOnBill('KRISHI NUTRITION COMPANY', ['KRISHL NUTRITION CO']), true);
+check('other company does not match', nameAppearsOnBill('SUGUNA FOODS', [krishiOcr]), false);
+check('bill match ok with KRISH]', matchWeighBillToTrip({
+  selectedTruck: 'TN33AB1234', selectedParty: 'KRISHI NUTRITION COMPANY', selectedUnit: 'PERUNDURAI',
+  billTruck: 'TN33AB1234', billParty: krishiOcr, billUnit: null, billHeading: krishiOcr,
+  billOcr: `${krishiOcr}\nPerundurai,Erode-Dist`,
+}).ok, true);
 
 console.log(`weigh bill parser: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

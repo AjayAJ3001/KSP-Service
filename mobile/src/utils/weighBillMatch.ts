@@ -21,10 +21,33 @@ export const vehicleNosMatch = (a?: string | null, b?: string | null) => {
   return foldPlateChars(x) === foldPlateChars(y);
 };
 
+/**
+ * OCR often reads I as ] [ ! | or 1, and O as 0, inside names (KRISH] -> KRISHI).
+ * Fold those before comparing names.
+ */
+export const foldOcrName = (value?: string | null) =>
+  String(value || '')
+    .toUpperCase()
+    .replace(/([A-Z])[\][!|¡]/g, '$1I')
+    .replace(/[\][!|¡](?=[A-Z])/g, 'I')
+    .replace(/(?<=[A-Z])1|1(?=[A-Z]{2})/g, 'I')
+    .replace(/(?<=[A-Z])0(?=[A-Z])/g, 'O');
+
+/** A name word of 6+ letters found with at most one wrong letter (one OCR slip). */
+const nearlyIncludes = (hay: string, word: string) => {
+  if (word.length < 6 || hay.length < word.length) return false;
+  for (let i = 0; i + word.length <= hay.length; i++) {
+    let miss = 0;
+    for (let j = 0; j < word.length && miss <= 1; j++) if (hay[i + j] !== word[j]) miss++;
+    if (miss <= 1) return true;
+  }
+  return false;
+};
+
 const expandNameAliases = (value?: string | null): string[] => {
   const raw = String(value || '').trim();
   if (!raw) return [];
-  const upper = raw.toUpperCase();
+  const upper = foldOcrName(raw);
   const compact = upper.replace(NOISE_NAME, ' ').replace(/[^A-Z0-9]+/g, '');
   const out = new Set<string>([raw, upper]);
   if (compact === 'KNC' || /(^|[^A-Z0-9])KNC([^A-Z0-9]|$)/.test(upper)) {
@@ -47,8 +70,7 @@ const expandNameAliases = (value?: string | null): string[] => {
 
 export const namesLooselyMatch = (a?: string | null, b?: string | null) => {
   const clean = (s?: string | null) =>
-    String(s || '')
-      .toUpperCase()
+    foldOcrName(s)
       .replace(NOISE_NAME, ' ')
       .replace(/[^A-Z0-9]+/g, '')
       .trim();
@@ -70,8 +92,7 @@ export const namesLooselyMatch = (a?: string | null, b?: string | null) => {
 };
 
 const significantNameWords = (value?: string | null) =>
-  String(value || '')
-    .toUpperCase()
+  foldOcrName(value)
     .replace(NOISE_NAME, ' ')
     .replace(/[^A-Z0-9 ]+/g, ' ')
     .split(/\s+/)
@@ -82,18 +103,17 @@ export const nameAppearsOnBill = (selected?: string | null, sources: Array<strin
   const haystacks = sources.filter(Boolean).map((s) => String(s));
   if (!haystacks.length) return false;
   if (haystacks.some((h) => namesLooselyMatch(h, selected))) return true;
-  const hay = String(haystacks.join(' '))
-    .toUpperCase()
+  const hay = foldOcrName(haystacks.join(' '))
     .replace(NOISE_NAME, ' ')
     .replace(/[^A-Z0-9]+/g, '');
-  const needle = String(selected)
-    .toUpperCase()
+  const needle = foldOcrName(selected)
     .replace(NOISE_NAME, ' ')
     .replace(/[^A-Z0-9]+/g, '');
   if (needle.length >= 4 && hay.includes(needle)) return true;
   const words = significantNameWords(selected);
   if (words.length && words.every((w) => hay.includes(w))) return true;
-  return words.some((w) => w.length >= 5 && hay.includes(w));
+  if (words.some((w) => w.length >= 5 && hay.includes(w))) return true;
+  return words.some((w) => nearlyIncludes(hay, w));
 };
 
 export const billMatchesTrip = (opts: {
