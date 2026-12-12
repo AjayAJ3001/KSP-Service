@@ -9,6 +9,9 @@ const PORT = parseInt(process.env.PORT || '5000', 10);
  * Automatically terminates any stale or orphaned process occupying the target port.
  */
 function freePort(port: number): void {
+  // Development convenience only. In production a process manager (pm2/systemd) owns the
+  // port; killing it here makes two copies kill each other in a loop ("Killed").
+  if (process.env.NODE_ENV === 'production') return;
   try {
     if (process.platform === 'win32') {
       const output = execSync(`netstat -ano | findstr :${port}`, {
