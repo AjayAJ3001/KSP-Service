@@ -9,7 +9,8 @@
     "start": "node dist/server.js",
     "test:setup-db": "ts-node --transpile-only tests/setupTestDb.ts",
     "test:money": "ts-node --transpile-only tests/moneyFlow.test.ts",
-    "ledger:check": "ts-node --transpile-only recompute_driver_ledgers.ts"
+    "ledger:check": "ts-node --transpile-only recompute_driver_ledgers.ts",
+    "test:weighbill": "ts-node --transpile-only tests/weighBill.test.ts"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
@@ -17,6 +18,7 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "helmet": "^8.0.0",
+    "jimp": "^1.7.0",
     "jsonwebtoken": "^9.0.2",
     "morgan": "^1.10.0",
     "pg": "^8.13.3",

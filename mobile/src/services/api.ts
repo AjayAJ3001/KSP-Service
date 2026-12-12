@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 export const API_PORT = 5000;
 /** PC Wi‑Fi IP for this LAN. USB phones also reach the PC via adb reverse on localhost. */
-export const CURRENT_WIFI_IP = '189.72.146.91';
+export const CURRENT_WIFI_IP = '192.168.1.4';
 const EXTRA_WIFI_IPS = ['189.72.146.91'];
 
 const SAVED_URL_KEY = 'ksp_server_base_url';
@@ -56,8 +56,27 @@ const api = axios.create({
 let memoryToken: string | null = null;
 let discovering: Promise<string | null> | null = null;
 
+/**
+ * A login token belongs to the server that issued it (its own database and users).
+ * Every request of a session goes to that server, so a slow network can never move a
+ * logged-in user to another server (local PC ↔ live), where the same user id may be a
+ * different person or role ("You do not have permission to perform this action").
+ */
+const TOKEN_SERVER_KEY = 'ksp_token_server';
+let tokenServer: string | null | undefined; // undefined = not read from storage yet
+
 export const setCachedAuthToken = (token: string | null) => {
   memoryToken = token;
+  if (!token) {
+    tokenServer = null;
+    AsyncStorage.removeItem(TOKEN_SERVER_KEY).catch(() => {});
+  }
+};
+
+/** Call right after a successful login: binds the session to the server that answered it. */
+export const rememberTokenServer = async () => {
+  tokenServer = toApiUrl((api.defaults.baseURL as string) || DEFAULT_BASE_URL);
+  await AsyncStorage.setItem(TOKEN_SERVER_KEY, tokenServer);
 };
 
 const loadLanApiUrls = async (): Promise<string[]> => {
@@ -163,6 +182,13 @@ api.interceptors.request.use(
       memoryToken = token;
     }
     if (token && config.headers) {
+      if (tokenServer === undefined) tokenServer = await AsyncStorage.getItem(TOKEN_SERVER_KEY);
+      if (!tokenServer) {
+        // Session from an older app version: bind it to the server it is using now.
+        tokenServer = toApiUrl((config.baseURL as string) || (api.defaults.baseURL as string) || DEFAULT_BASE_URL);
+        await AsyncStorage.setItem(TOKEN_SERVER_KEY, tokenServer);
+      }
+      config.baseURL = tokenServer;
       config.headers.Authorization = `Bearer ${token}`;
     }
     return config;
@@ -192,7 +218,9 @@ api.interceptors.response.use(
 
     if (error.response?.status === 401) {
       memoryToken = null;
+      tokenServer = null;
       await AsyncStorage.removeItem('ksp_mobile_token');
+      await AsyncStorage.removeItem(TOKEN_SERVER_KEY);
     }
 
     const message = error.response?.data?.message || error.message || 'Network error. Please verify server connection.';

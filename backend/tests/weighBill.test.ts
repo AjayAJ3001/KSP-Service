@@ -1,0 +1,100 @@
+/**
+ * Weighment bill parser checks on OCR-style text (made-up numbers, real layouts).
+ * Run: npm run test:weighbill
+ */
+import { OCR_PASS_SEPARATOR, parseWeighBillText } from '../src/utils/parseWeighBill';
+
+let passed = 0;
+let failed = 0;
+const check = (name: string, actual: unknown, expected: unknown) => {
+  if (JSON.stringify(actual) === JSON.stringify(expected)) {
+    passed++;
+  } else {
+    failed++;
+    console.log(`FAIL ${name}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+};
+
+// 1. Material Receipt Note (Accepted Qty in MT), read after rotation, psm 6 rows.
+const receipt = [
+  'KRISH! NUTRITION COMPANY PRIVATE LIMITED',
+  'Material Receipt Note',
+  'Gate Entry No : 1000123456 05.10.2025 05.10.2025',
+  'Purchase Order No : 4600000999 30.09.2025 IN TIME OUT TIME',
+  'Supplier Name : SAMPLE AGRO PRODUCTS',
+  'Material : MAIZE',
+  'Bill No : 12/3456 01.10.2025',
+  'Bill Qty : 26.410 MT Excess / Shortage(KG)',
+  'Received Qty : 26.410 MT 0.000',
+  'Accepted Qty : 26.380 MT',
+  'Rejected Qty : 0.030 MT',
+  'Truck No TN33AB1234',
+].join('\n');
+const r1 = parseWeighBillText(receipt, 'TN33AB1234', 'KRISHI NUTRITION COMPANY');
+check('receipt weight', r1.goods_weight, 26.38);
+check('receipt source', r1.weight_source, 'ACCEPTED');
+check('receipt truck', r1.vehicle_no, 'TN33AB1234');
+check('receipt slip', r1.slip_no, '1000123456');
+check('receipt party', r1.party_name, 'KRISHI NUTRITION COMPANY');
+
+// 2. Column slip: labels in boxes, values printed above the NETT WEIGHT label (sparse OCR).
+const columnSlip = [
+  'R.G. SAMPLE & CO',
+  'WEIGHING SLIP',
+  'Sl. No.',
+  'RGS.25001234',
+  'Date',
+  '11-Sep-2025',
+  'VEHICLE No.',
+  'TN52D1234',
+  'Gross Weight',
+  'Tare Weight',
+  '10.220',
+  '09:21:40 AM',
+  '31.130',
+  'NETT: WEIGHT',
+].join('\n');
+const r2 = parseWeighBillText(columnSlip, 'TN52D1234');
+check('column net', r2.goods_weight, 31.13);
+check('column source', r2.weight_source, 'NET');
+check('column slip', r2.slip_no, 'RGS.25001234');
+check('column date', r2.bill_date, '11-09-2025');
+check('column truck', r2.vehicle_no, 'TN52D1234');
+
+// 3. Gross − Tare = Net, all three read in comma kg format.
+const triangle = ['WEIGHING SLIP', 'Gross Weight', 'Tare Weight', 'NETT WEIGHT', '41,350', '10,220', '31,130'].join('\n');
+check('triangle net', parseWeighBillText(triangle).goods_weight, 31.13);
+
+// 4. Gross and tare only, net not read: must not guess.
+const noNet = ['WEIGHING SLIP', 'Gross Weight', 'Tare Weight', 'NETT WEIGHT', '43,200', '10,560'].join('\n');
+check('no net read -> null', parseWeighBillText(noNet).goods_weight, null);
+
+// 5. Passes that disagree on the column value: no answer.
+const conflict = [
+  ['Tare Weight', '10.220', '31.130', 'NETT WEIGHT'].join('\n'),
+  ['Tare Weight', '10.220', '29.870', 'NETT WEIGHT'].join('\n'),
+].join(OCR_PASS_SEPARATOR);
+check('conflicting passes -> null', parseWeighBillText(conflict).goods_weight, null);
+
+// 6. Same-line labelled net.
+const labelled = ['WEIGHMENT SLIP', 'Gross Weight : 38,420 Kg', 'Tare Weight : 12,070 Kg', 'Net Weight : 26,350 Kg'].join('\n');
+check('labelled net', parseWeighBillText(labelled).goods_weight, 26.35);
+
+// 7. App screenshot / non-bill text must give no weight (BILL is a word, not 8111).
+const screenshot = [
+  'New Trip Entry',
+  'Bill Not Readable',
+  'Weight could not be read. Capture Net Weight,',
+  'Nett Weight, or Accepted Qty and try again.',
+  'Upload Another Bill',
+  'Close',
+  '0 Tons x 300.00',
+].join('\n');
+check('screenshot -> null', parseWeighBillText(screenshot).goods_weight, null);
+
+// 8. Sideways garbage with random large numbers must not produce a weight.
+const garbage = ['1A 0SL°L2 + AD pan@23ay', '25352 18 44120', '(On)38e10US [ SSX] IN 0SLLT'].join('\n');
+check('garbage -> null', parseWeighBillText(garbage).goods_weight, null);
+
+console.log(`weigh bill parser: ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

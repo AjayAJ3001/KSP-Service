@@ -197,6 +197,7 @@ const extractHeading = (lines: string[]) => {
     if (!cleaned || cleaned.length < 4 || cleaned.length > 80) continue;
     if (SKIP_HEADING.test(cleaned)) continue;
     if (/^[0-9.:\s/-]+$/.test(cleaned)) continue;
+    if (!/[A-Z]{3,}/.test(cleaned)) continue;
     if (/^(DATE|TIME|GROSS|TARE|NET|PARTY|CUSTOMER|VEHICLE|TRUCK|UNIT)/.test(cleaned)) continue;
     return cleaned;
   }
@@ -274,7 +275,9 @@ const numbersFrom = (text: string) => {
 
 const recoverOcrDigits = (text: string) =>
   text.replace(/\b([A-Z0-9]{4,6})\b/g, (tok) => {
-    if (!/[0-9]/.test(tok) && !/[OQDIZLSSGBTE]/.test(tok)) return tok;
+    // Only repair tokens that are already mostly numeric (e.g. 32S40). Plain words such as
+    // BILL or TOTE must never turn into weights.
+    if ((tok.match(/[0-9]/g) || []).length < 2) return tok;
     const mapped = tok
       .replace(/[OQD]/g, '0')
       .replace(/[IL]/g, '1')
@@ -292,6 +295,7 @@ const recoverOcrDigits = (text: string) =>
 const normalizeOcr = (rawText: string) =>
   recoverOcrDigits(
     String(rawText || '')
+      .replace(/([A-Za-z])!/g, '$1I')
       .replace(/[|]/g, ' ')
       .replace(/[–—_]/g, '-')
       .replace(/WE[I1L]GHT/gi, 'WEIGHT')
@@ -370,6 +374,74 @@ const valueAfterLabel = (lines: string[], label: RegExp, kind: FieldKind) => {
   return null;
 };
 
+/** OCR passes are joined with a form feed; positional rules work inside one pass only. */
+export const OCR_PASS_SEPARATOR = '\n\f\n';
+
+const NON_WEIGHT_LINE = /PHONE|CELL|MOBILE|CONTACT|PIN|GST|SL\.?\s*NO|SLIP|SERIAL|RST|GATE\s*ENTRY|ORDER|BILL\s*NO|PLOT|SF\s*NO|ISO|VEHICLE|TRUCK|LORRY|TIME/;
+
+/** Weight-looking numbers in reading order: 32.640 (MT) or 32640 (kg), not part of a plate/phone/date. */
+const weightTokens = (segment: string) => {
+  const out: number[] = [];
+  for (const line of segment.split(/\r?\n/)) {
+    if (NON_WEIGHT_LINE.test(line) && !/GROSS|TARE|NETT?[:.\s]*(?:WEIGHT|WT)/.test(line)) continue;
+    const re = /(?<![\dA-Z.:/-])(\d{1,2}\.\d{3}|\d{4,5})(?![\d.:/A-JL-Z-])/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line))) {
+      const raw = m[1];
+      const mt = raw.includes('.') ? parseFloat(raw) : parseInt(raw, 10) / 1000;
+      if (mt >= 3 && mt <= 55) out.push(Math.round(mt * 1000) / 1000);
+    }
+  }
+  return out;
+};
+
+/** Gross − Tare = Net, all three printed on the slip. Exact to 10 kg, or no answer. */
+const netFromTriangle = (lines: string[], grossKnown: number | null, tareKnown: number | null) => {
+  const values = Array.from(new Set(weightTokens(lines.join('\n'))));
+  const answers = new Set<number>();
+  for (const g of values) {
+    if (!fieldFits('gross', g) || (grossKnown != null && Math.abs(g - grossKnown) > 0.011)) continue;
+    for (const t of values) {
+      if (t === g || !fieldFits('tare', t) || (tareKnown != null && Math.abs(t - tareKnown) > 0.011)) continue;
+      for (const n of values) {
+        if (n === g || n === t || !fieldFits('net', n)) continue;
+        if (Math.abs(g - t - n) <= 0.011) answers.add(n);
+      }
+    }
+  }
+  return answers.size === 1 ? Array.from(answers)[0] : null;
+};
+
+/**
+ * Column layout: values printed top-to-bottom as Gross, Tare, Net above the NETT WEIGHT label.
+ * The net is the last weight before that label, and a smaller tare must be printed before it.
+ * Every OCR pass that finds one must agree.
+ */
+const netFromColumn = (text: string, grossKnown: number | null, tareKnown: number | null) => {
+  const answers = new Set<number>();
+  for (const segment of text.split('\f')) {
+    const labelAt = segment.search(/NETT?[:.\s]*(?:WEIGHT|WT)/);
+    if (labelAt < 0) continue;
+    const before = segment.slice(0, labelAt).split(/\r?\n/).slice(-9).join('\n');
+    const lineOfLabel = segment.slice(labelAt).split(/\r?\n/)[0] || '';
+    const tokens = weightTokens(`${before}${lineOfLabel.replace(/NETT?[:.\s]*(?:WEIGHT|WT)/, ' ')}`);
+    if (tokens.length < 2) continue;
+    const net = tokens[tokens.length - 1];
+    if (!fieldFits('net', net)) continue;
+    if (grossKnown != null && (net >= grossKnown || Math.abs(net - grossKnown) < 0.011)) continue;
+    if (tareKnown != null && Math.abs(net - tareKnown) < 0.011) continue;
+    const earlier = tokens.slice(0, -1);
+    if (!earlier.some((t) => fieldFits('tare', t) && t < net)) continue;
+    answers.add(net);
+  }
+  return answers.size === 1 ? Array.from(answers)[0] : null;
+};
+
+const MONTHS: Record<string, string> = {
+  JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
+  JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12',
+};
+
 export function parseWeighBillText(
   rawText: string,
   expectedVehicleNo?: string | null,
@@ -399,24 +471,10 @@ export function parseWeighBillText(
     }
   }
 
-  if (net_weight_mt == null) {
-    const kgNums: number[] = [];
-    for (const line of lines) {
-      if (/ACCEPTED|BILL\s*QTY|RECEIVED\s*QTY|REJECTED/i.test(line) && !/NETT?/i.test(line)) continue;
-      if (
-        /SLIP|SERIAL|RST|GATE\s*ENTRY|CHARGES|PHONE|CONTACT|CELL|VEHICLE|TRUCK/i.test(line) &&
-        !/GROSS|TARE|NET|WEIGHT|\bWT\b/i.test(line)
-      ) continue;
-      for (const n of numbersFrom(line)) {
-        if (n.value >= 8000 && n.value <= 49999) kgNums.push(n.value);
-      }
-    }
-    const unique = Array.from(new Set(kgNums));
-    const grossKg = gross_mt != null ? Math.round(gross_mt * 1000) : (unique.length ? Math.max(...unique) : 0);
-    const netKg =
-      unique.find((n) => n !== grossKg && n >= 15000 && n < grossKg && (grossKg - n) >= 4000 && (grossKg - n) <= 20000) ||
-      (unique.length === 1 && unique[0] >= 18000 && unique[0] <= 33000 ? unique[0] : null);
-    if (netKg) net_weight_mt = toMt(netKg, 'KG');
+  // Slips that print labels in one column and values in another (e.g. R.G. Sundar):
+  // the NETT WEIGHT label has no number beside it. Only accept a value that can be proven.
+  if (net_weight_mt == null && /NETT?[:.\s]*(?:WEIGHT|WT)|GROSS|TARE/.test(text)) {
+    net_weight_mt = netFromTriangle(lines, gross_mt, tare_mt) ?? netFromColumn(text, gross_mt, tare_mt);
   }
 
   const accepted_weight_mt =
@@ -439,6 +497,8 @@ export function parseWeighBillText(
     text.match(/SLIP\s*NO[:\s.-]*([0-9]{3,})/) ||
     text.match(/SERIAL\s*NO[:\s.-]*([0-9]{3,})/) ||
     text.match(/RST\s*NO[:\s.-]*([0-9]{3,})/) ||
+    text.match(/SL\.?\s*NO\.?[:\s.-]*([A-Z]{2,4}[.\s-]{0,2}[0-9]{5,})/) ||
+    text.match(/\b(?!NO\.)([A-Z]{2,4}\.\s?[0-9]{6,})\b/) ||
     text.match(/SL\.?\s*NO[:\s.-]*([0-9]{3,})/);
 
   const vehicle_no = pickVehicleNo(`${rawText}\n${text}`, expectedVehicleNo);
@@ -475,10 +535,14 @@ export function parseWeighBillText(
   const dateMatch =
     text.match(/\bDATE[:\s.-]*([0-3]?\d[-./][0-1]?\d[-./](?:20)?\d{2})/) ||
     text.match(/BILL\s*NO[:\s].*?([0-3]?\d[./][0-1]?\d[./](?:20)?\d{2})/) ||
+    text.match(/\b([0-3]?\d[-\s./]{1,2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[-\s./,]{1,2}(?:20)?\d{2})\b/) ||
     text.match(/\b([0-3]?\d[./-][0-1]?\d[./-](?:20)?\d{2})\b/);
   let bill_date: string | null = null;
   if (dateMatch) {
-    const parts = String(dateMatch[1]).split(/[./-]/);
+    const parts = String(dateMatch[1])
+      .replace(/(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*/, (mon) => `-${MONTHS[mon.slice(0, 3)]}-`)
+      .split(/[-\s./,]+/)
+      .filter(Boolean);
     if (parts.length === 3) {
       const [d, m, yRaw] = parts;
       const y = yRaw.length === 2 ? `20${yRaw}` : yRaw;

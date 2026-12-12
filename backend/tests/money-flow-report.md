@@ -1,6 +1,6 @@
 # Driver money-flow test report
 
-Run: 2026-12-07T12:26:12.072Z
+Run: 2026-12-12T09:19:05.374Z
 **738 correct, 0 wrong** across 19 scenarios.
 
 

@@ -88,7 +88,7 @@ export const parseWeighBill = asyncHandler(async (req: AuthRequest, res: Respons
   );
   let ocrText = '';
   try {
-    ocrText = await ocrWeighBill(buffer);
+    ocrText = await ocrWeighBill(buffer, expected_vehicle_no ? String(expected_vehicle_no) : null);
   } catch {
     ocrText = '';
   }

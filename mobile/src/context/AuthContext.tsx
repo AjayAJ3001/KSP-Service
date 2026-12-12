@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { User } from '../types';
 import { mobileAuthService } from '../services/mobileService';
-import { discoverWorkingBaseUrl, setCachedAuthToken } from '../services/api';
+import { discoverWorkingBaseUrl, rememberTokenServer, setCachedAuthToken } from '../services/api';
 
 interface AuthContextType {
   user: User | null;
@@ -58,8 +58,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const login = async (username: string, password: string) => {
+    // Forget the previous session (token + its server) before picking a server for this login.
+    await AsyncStorage.removeItem('ksp_mobile_token');
+    setCachedAuthToken(null);
     await discoverWorkingBaseUrl();
     const res = await mobileAuthService.login(username, password);
+    await rememberTokenServer(); // this session now always talks to the server that logged it in
     setCachedAuthToken(res.data.token);
     setToken(res.data.token);
     setUser(res.data.user);
