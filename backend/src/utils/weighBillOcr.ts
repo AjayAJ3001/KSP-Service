@@ -1,7 +1,14 @@
 import crypto from 'crypto';
-import { OCR_PASS_SEPARATOR, parseWeighBillText, vehicleNosMatch } from './parseWeighBill';
+import { OCR_PASS_SEPARATOR, nameAppearsOnBill, parseWeighBillText, pickVehicleNo, vehicleNosMatch } from './parseWeighBill';
 
-const ocrCache = new Map<string, string>();
+export type WeighBillOcrResult = {
+  /** All OCR passes, joined with OCR_PASS_SEPARATOR. */
+  text: string;
+  /** Text read from the box beside a "Party Name" / "Customer" label, one entry per read. */
+  partyReads: string[];
+};
+
+const ocrCache = new Map<string, WeighBillOcrResult>();
 const OCR_CACHE_LIMIT = 40;
 
 /** Long side the photo is scaled to before OCR. Small print stays readable, speed stays steady. */
@@ -47,13 +54,13 @@ export const warmupWeighBillOcr = () => {
   void getWorker().catch(() => {});
 };
 
-const rememberOcr = (hash: string, text: string) => {
-  if (!text) return;
+const rememberOcr = (hash: string, result: WeighBillOcrResult) => {
+  if (!result.text) return;
   if (ocrCache.size >= OCR_CACHE_LIMIT) {
     const first = ocrCache.keys().next().value;
     if (first) ocrCache.delete(first);
   }
-  ocrCache.set(hash, text);
+  ocrCache.set(hash, result);
 };
 
 const loadJimp = () => {
@@ -121,67 +128,163 @@ const VARIANTS: Variant[] = [
 
 const KEYWORDS = /GROSS|TARE|NETT?|WEIGHT|QTY|QUANTITY|ACCEPTED|RECEIVED|TRUCK|VEHICLE|DATE|BILL|SLIP|MATERIAL|PARTY|SUPPLIER/gi;
 
-type Read = { weight: boolean; truck: boolean; complete: boolean; score: number };
+type Expect = { vehicleNo?: string | null; partyName?: string | null };
+type Read = { weight: boolean; truck: boolean; party: boolean; core: boolean; complete: boolean; score: number };
 
-const judge = (text: string, expectedVehicleNo?: string | null): Read => {
-  const parsed = parseWeighBillText(text, expectedVehicleNo || null);
+const judge = (text: string, expect: Expect): Read => {
+  const parsed = parseWeighBillText(text, expect.vehicleNo || null);
   const weight = !!parsed.goods_weight;
-  const truck = !!parsed.vehicle_no && (!expectedVehicleNo || vehicleNosMatch(parsed.vehicle_no, expectedVehicleNo));
+  const truck = !!parsed.vehicle_no && (!expect.vehicleNo || vehicleNosMatch(parsed.vehicle_no, expect.vehicleNo));
+  const party = !expect.partyName || nameAppearsOnBill(expect.partyName, [text]);
   const keywords = (text.match(KEYWORDS) || []).length;
   // Date is not required: a fallback date must not decide when reading stops.
-  const complete = weight && truck && !!parsed.slip_no;
-  return { weight, truck, complete, score: keywords + (weight ? 20 : 0) + (truck ? 10 : 0) };
+  const core = weight && truck && !!parsed.slip_no;
+  const complete = core && party;
+  return { weight, truck, party, core, complete, score: keywords + (weight ? 20 : 0) + (truck ? 10 : 0) };
 };
 
-const recognize = async (worker: any, image: Buffer, psm: string) => {
+type Word = { text: string; bbox: { x0: number; y0: number; x1: number; y1: number } };
+type Pass = { text: string; words: Word[] };
+
+const recognize = async (worker: any, image: Buffer, psm: string): Promise<Pass> => {
   await worker.setParameters({ tessedit_pageseg_mode: psm });
-  return String((await worker.recognize(image)).data?.text || '');
+  const data = (await worker.recognize(image, {}, { text: true, blocks: true })).data || {};
+  return { text: String(data.text || ''), words: Array.isArray(data.words) ? data.words : [] };
 };
 
 /** Plain read, used when the photo cannot be decoded for cleanup. */
-const ocrPlain = async (worker: any, buffer: Buffer, expectedVehicleNo?: string | null) => {
-  const first = await recognize(worker, buffer, '6');
-  if (judge(first, expectedVehicleNo).weight) return first;
-  const second = await recognize(worker, buffer, '4');
-  return [first, second].join(OCR_PASS_SEPARATOR).trim();
+const ocrPlain = async (worker: any, buffer: Buffer, expect: Expect): Promise<WeighBillOcrResult> => {
+  const first = (await recognize(worker, buffer, '6')).text;
+  if (judge(first, expect).weight) return { text: first, partyReads: [] };
+  const second = (await recognize(worker, buffer, '4')).text;
+  return { text: [first, second].join(OCR_PASS_SEPARATOR).trim(), partyReads: [] };
 };
 
-const ocrCleaned = async (worker: any, Jimp: any, buffer: Buffer, expectedVehicleNo?: string | null) => {
+const PARTY_LABEL = /^(PARTY|CUSTOMER|CONSIGNEE)/i;
+const VEHICLE_LABEL = /^(VEHICLE|VECHILE|VEHICAL|VAHICLE|TRUCK|LORRY)/i;
+
+/** Crops that read just the value printed to the right of a label (for faint dot-matrix values). */
+const FIELD_VARIANTS: Variant[] = [
+  { psm: '7', prep: greyNormalized },
+  { psm: '6', prep: greyNormalized },
+  {
+    psm: '6',
+    prep: (img) => {
+      greyNormalized(img);
+      const d = img.bitmap.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const v = d[i] < 150 ? 0 : 255;
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
+      return img;
+    },
+  },
+  { psm: '6', prep: (img) => adaptiveThreshold(img, 1 / 6, 0.1) },
+];
+
+const readFieldBeside = async (worker: any, upright: any, words: Word[], label: RegExp, outOfTime: () => boolean) => {
+  const W = upright.bitmap.width;
+  const H = upright.bitmap.height;
+  const found: Word[] = [];
+  for (const w of words) {
+    if (!label.test(String(w.text || '').trim())) continue;
+    const cy = (w.bbox.y0 + w.bbox.y1) / 2;
+    if (found.some((f) => Math.abs((f.bbox.y0 + f.bbox.y1) / 2 - cy) < (f.bbox.y1 - f.bbox.y0))) continue;
+    found.push(w);
+    if (found.length >= 2) break;
+  }
+  const reads: string[] = [];
+  for (const lab of found) {
+    const h = Math.max(12, lab.bbox.y1 - lab.bbox.y0);
+    const cy = (lab.bbox.y0 + lab.bbox.y1) / 2;
+    const nameWord = words.find(
+      (w) =>
+        w !== lab &&
+        /^(NAME|NO\.?|NUMBER)/i.test(String(w.text || '').trim()) &&
+        Math.abs((w.bbox.y0 + w.bbox.y1) / 2 - cy) < h &&
+        w.bbox.x0 >= lab.bbox.x1 &&
+        w.bbox.x0 - lab.bbox.x1 < h * 3
+    );
+    const x = Math.round((nameWord ? nameWord.bbox.x1 : lab.bbox.x1) + h * 0.5);
+    const y = Math.max(0, Math.round(cy - h * 1.3));
+    const cw = W - x;
+    const ch = Math.min(H, Math.round(cy + h * 1.3)) - y;
+    if (cw < h * 2 || ch < 8) continue;
+    for (const variant of FIELD_VARIANTS) {
+      if (outOfTime()) return reads;
+      const crop = upright.clone().crop({ x, y, w: cw, h: ch });
+      crop.scale(3);
+      const text = (await recognize(worker, (await variant.prep(crop).getBuffer('image/png')) as Buffer, variant.psm)).text;
+      const clean = text.replace(/\s+/g, ' ').trim();
+      if (clean) reads.push(clean);
+    }
+  }
+  return reads;
+};
+
+const ocrCleaned = async (worker: any, Jimp: any, buffer: Buffer, expect: Expect): Promise<WeighBillOcrResult> => {
   const started = Date.now();
   const outOfTime = () => Date.now() - started > OCR_TIME_BUDGET_MS;
   const base = await Jimp.read(buffer);
   const long = Math.max(base.bitmap.width, base.bitmap.height);
   if (long !== OCR_LONG_SIDE) base.scale(OCR_LONG_SIDE / long);
 
-  const passImage = async (rotation: number, variant: Variant) => {
+  const rotated = (rotation: number) => {
     const img = base.clone();
     if (rotation) img.rotate(rotation);
-    return (await variant.prep(img).getBuffer('image/png')) as Buffer;
+    return img;
   };
+  const passImage = async (rotation: number, variant: Variant) =>
+    (await variant.prep(rotated(rotation)).getBuffer('image/png')) as Buffer;
 
   // 1. Find the upright orientation: the first one whose weight can be read wins.
-  let best = { rotation: 0, text: '', read: { weight: false, truck: false, complete: false, score: -1 } as Read };
+  let best = { rotation: 0, pass: { text: '', words: [] } as Pass, read: { score: -1 } as Read };
   for (const rotation of ROTATIONS) {
-    const text = await recognize(worker, await passImage(rotation, VARIANTS[0]), VARIANTS[0].psm);
-    const read = judge(text, expectedVehicleNo);
-    if (read.weight || read.score > best.read.score) best = { rotation, text, read };
-    if (read.complete) return text;
+    const pass = await recognize(worker, await passImage(rotation, VARIANTS[0]), VARIANTS[0].psm);
+    const read = judge(pass.text, expect);
+    if (read.weight || read.score > best.read.score) best = { rotation, pass, read };
+    if (read.complete) return { text: pass.text, partyReads: [] };
     if (read.weight || outOfTime()) break;
   }
 
-  // 2. Extra reads of the upright photo with other cleanups, merged, until weight, truck and slip no are found.
-  const texts = [best.text];
+  const passes = [best.pass];
+  const upright = rotated(best.rotation);
+  const fieldLines: string[] = [];
+  let partyReads: string[] = [];
+  const merged = () =>
+    [...passes.map((p) => p.text), ...(fieldLines.length ? [fieldLines.join('\n')] : [])].join(OCR_PASS_SEPARATOR);
+  let read = best.read;
+
+  // 2. Truck or party missing: read just the box beside its label (fast, and reads faint print best).
+  const readFields = async () => {
+    const words = passes.flatMap((p) => p.words);
+    if (!read.truck) {
+      const truckReads = await readFieldBeside(worker, upright, words, VEHICLE_LABEL, outOfTime);
+      // Only a box read that shows the selected truck counts; stray text must not become a plate.
+      const plateReads = expect.vehicleNo
+        ? truckReads.filter((r) => vehicleNosMatch(pickVehicleNo(r, expect.vehicleNo), expect.vehicleNo))
+        : [];
+      fieldLines.push(...plateReads.map((r) => `VEHICLE NO: ${r}`));
+    }
+    if (!read.party && expect.partyName && !partyReads.length) {
+      partyReads = await readFieldBeside(worker, upright, words, PARTY_LABEL, outOfTime);
+    }
+    read = judge(merged(), expect);
+  };
+  await readFields();
+
+  // 3. Extra full-page reads with other cleanups until weight, truck and slip no are found.
   for (const variant of VARIANTS.slice(1)) {
-    if (outOfTime()) break;
-    texts.push(await recognize(worker, await passImage(best.rotation, variant), variant.psm));
-    const merged = texts.join(OCR_PASS_SEPARATOR);
-    const read = judge(merged, expectedVehicleNo);
-    if (read.complete) break;
+    if (read.core || outOfTime()) break;
+    passes.push(await recognize(worker, await passImage(best.rotation, variant), variant.psm));
+    read = judge(merged(), expect);
+    if (!read.truck || (!read.party && !partyReads.length)) await readFields();
   }
-  return texts.join(OCR_PASS_SEPARATOR).trim();
+  const text = merged();
+  return { text: text.trim(), partyReads };
 };
 
-export async function ocrWeighBill(buffer: Buffer, expectedVehicleNo?: string | null): Promise<string> {
+export async function ocrWeighBill(buffer: Buffer, expect: Expect = {}): Promise<WeighBillOcrResult> {
   const hash = hashBillImage(buffer);
   const cached = ocrCache.get(hash);
   if (cached) return cached;
@@ -194,20 +297,19 @@ export async function ocrWeighBill(buffer: Buffer, expectedVehicleNo?: string | 
   await previous;
   try {
     const worker = await getWorker();
-    if (!worker) return '';
+    if (!worker) return { text: '', partyReads: [] };
     const Jimp = loadJimp();
-    let text = '';
+    let result: WeighBillOcrResult = { text: '', partyReads: [] };
     if (Jimp) {
       try {
-        text = await ocrCleaned(worker, Jimp, buffer, expectedVehicleNo);
+        result = await ocrCleaned(worker, Jimp, buffer, expect);
       } catch (err) {
         console.warn('Weigh bill cleanup failed, reading the photo as is:', (err as Error)?.message);
-        text = '';
       }
     }
-    if (!text) text = await ocrPlain(worker, buffer, expectedVehicleNo);
-    rememberOcr(hash, text);
-    return text;
+    if (!result.text) result = await ocrPlain(worker, buffer, expect);
+    rememberOcr(hash, result);
+    return result;
   } finally {
     unlock();
   }

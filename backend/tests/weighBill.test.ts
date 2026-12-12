@@ -2,7 +2,7 @@
  * Weighment bill parser checks on OCR-style text (made-up numbers, real layouts).
  * Run: npm run test:weighbill
  */
-import { OCR_PASS_SEPARATOR, matchWeighBillToTrip, nameAppearsOnBill, parseWeighBillText } from '../src/utils/parseWeighBill';
+import { OCR_PASS_SEPARATOR, matchWeighBillToTrip, nameAppearsOnBill, parseWeighBillText, partyMatchesFieldReads } from '../src/utils/parseWeighBill';
 
 let passed = 0;
 let failed = 0;
@@ -107,6 +107,21 @@ check('bill match ok with KRISH]', matchWeighBillToTrip({
   billTruck: 'TN33AB1234', billParty: krishiOcr, billUnit: null, billHeading: krishiOcr,
   billOcr: `${krishiOcr}\nPerundurai,Erode-Dist`,
 }).ok, true);
+
+// 10. Faint party box read on its own ("Knish" for Krishi): closest known party wins, or no answer.
+const parties = ['KRISHI NUTRITION COMPANY', 'KRISHNA FEEDS', 'SUGUNA FOODS'];
+check('Knish -> Krishi', partyMatchesFieldReads('KRISHI NUTRITION COMPANY', ['| Knish ; ;', 'Fonshi'], parties), true);
+check('Knish is not Suguna', partyMatchesFieldReads('SUGUNA FOODS', ['Knish'], parties), false);
+check('Krishna read is not Krishi', partyMatchesFieldReads('KRISHI NUTRITION COMPANY', ['Krishna'], parties), false);
+check('nothing read -> no', partyMatchesFieldReads('KRISHI NUTRITION COMPANY', [], parties), false);
+check('garbage read -> no', partyMatchesFieldReads('KRISHI NUTRITION COMPANY', ['~ ] ‘9M MY'], parties), false);
+
+// 11. Unit / "to" not on the bill: the selected unit is accepted; party still required.
+const slipNoUnit = { selectedTruck: 'TN52D1234', selectedParty: 'KRISHI NUTRITION COMPANY', selectedUnit: 'NAMAKKAL',
+  billTruck: 'TN52D1234', billParty: null, billUnit: null, billHeading: 'R.G. SAMPLE & CO', billOcr: 'WEIGHING SLIP' };
+check('unit not on bill, party verified -> ok', matchWeighBillToTrip({ ...slipNoUnit, partyVerified: true }).ok, true);
+check('party not found -> mismatch', matchWeighBillToTrip(slipNoUnit).title, 'Party Name Mismatch');
+check('truck differs -> mismatch', matchWeighBillToTrip({ ...slipNoUnit, billTruck: 'TN33AB9999', partyVerified: true }).title, 'Truck Number Mismatch');
 
 console.log(`weigh bill parser: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

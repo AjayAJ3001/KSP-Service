@@ -4,7 +4,7 @@ import { AppError, asyncHandler } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import { createAuditLog } from '../utils/auditLog';
 import { applyOwnerScope, applyVehicleScope, assertOwnerVehicle, assertOwnerVehicleAsync, assertTripInOwnerScope, hasFleetWideAccess, isCompanyOperatorUserId, isFleetScoped, sqlManagerVisibleTrip } from '../utils/ownerScope';
-import { matchWeighBillToTrip, normalizeVehicleNo, parseWeighBillText, vehicleNosMatch } from '../utils/parseWeighBill';
+import { matchWeighBillToTrip, normalizeVehicleNo, parseWeighBillText, partyMatchesFieldReads, vehicleNosMatch } from '../utils/parseWeighBill';
 import { decodeBillImage, hashBillImage, ocrWeighBill } from '../utils/weighBillOcr';
 import { assertManagerCanDisburse } from '../utils/managerWallet';
 import { attachTripLedgers, lockDriverMoney, recomputeDriverSettlements } from '../utils/driverLedger';
@@ -86,13 +86,21 @@ export const parseWeighBill = asyncHandler(async (req: AuthRequest, res: Respons
   const destPromise = query(
     `SELECT DISTINCT to_location FROM routes WHERE status <> 'INACTIVE' AND to_location IS NOT NULL`
   );
+  const partiesPromise = query(`SELECT name FROM parties WHERE status <> 'INACTIVE'`);
   let ocrText = '';
+  let partyReads: string[] = [];
   try {
-    ocrText = await ocrWeighBill(buffer, expected_vehicle_no ? String(expected_vehicle_no) : null);
+    const ocr = await ocrWeighBill(buffer, {
+      vehicleNo: expected_vehicle_no ? String(expected_vehicle_no) : null,
+      partyName: expected_party_name ? String(expected_party_name) : null,
+    });
+    ocrText = ocr.text;
+    partyReads = ocr.partyReads;
   } catch {
     ocrText = '';
   }
   const destRes = await destPromise;
+  const partiesRes = await partiesPromise;
   const parsed = parseWeighBillText(
     ocrText,
     expected_vehicle_no ? String(expected_vehicle_no) : null,
@@ -122,7 +130,20 @@ export const parseWeighBill = asyncHandler(async (req: AuthRequest, res: Respons
     billUnit: parsed.unit_name,
     billHeading: parsed.heading_name,
     billOcr: ocrText,
+    partyVerified: partyMatchesFieldReads(
+      expected_party_name ? String(expected_party_name) : null,
+      partyReads,
+      partiesRes.rows.map((r: any) => String(r.name))
+    ),
   });
+  // Once the bill is accepted, report the verified party and the selected unit / "to"
+  // (often not printed on the slip), so later checks on save see the same names.
+  const accepted = match.ok
+    ? {
+        party_name: String(expected_party_name),
+        unit_name: String(expected_unit_name),
+      }
+    : {};
 
   res.json({
     success: true,
@@ -131,6 +152,7 @@ export const parseWeighBill = asyncHandler(async (req: AuthRequest, res: Respons
       : 'Net / Nett weight read from bill.',
     data: {
       ...parsed,
+      ...accepted,
       weigh_bill_hash: hash,
       ocr_preview: ocrText.slice(0, 1200),
       match,

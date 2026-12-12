@@ -586,8 +586,64 @@ export function parseWeighBillText(
   };
 }
 
+/** Edit distance between two short words. */
+const editDistance = (a: string, b: string) => {
+  const prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0];
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const keep = prev[j];
+      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = keep;
+    }
+  }
+  return prev[b.length];
+};
+
+const partyKeyWords = (name: string) => {
+  const words = significantNameWords(name);
+  if (words.length) return words;
+  return foldOcrName(name).replace(/[^A-Z ]+/g, ' ').split(/\s+/).filter((w) => w.length >= 3);
+};
+
+/**
+ * The text read from the box beside the "Party Name" label (faint print, e.g. "Knish" for Krishi).
+ * The selected party is accepted only when it is clearly the closest of all known parties:
+ * at most 40% of its letters wrong, and no other party as close.
+ */
+export function partyMatchesFieldReads(
+  selectedParty: string | null | undefined,
+  fieldReads: string[] | null | undefined,
+  knownParties: string[] | null | undefined
+): boolean {
+  if (!selectedParty) return false;
+  const candidates = (fieldReads || [])
+    .flatMap((r) => foldOcrName(r).replace(/[^A-Z ]+/g, ' ').split(/\s+/))
+    .filter((w) => w.length >= 3);
+  if (!candidates.length) return false;
+  const distance = (name: string) => {
+    let best = Infinity;
+    for (const word of partyKeyWords(name)) {
+      for (const c of candidates) best = Math.min(best, editDistance(c, word) / Math.max(c.length, word.length));
+    }
+    return best;
+  };
+  const selected = distance(selectedParty);
+  if (selected > 0.4) return false;
+  for (const other of knownParties || []) {
+    if (!other || namesLooselyMatch(other, selectedParty)) continue;
+    if (distance(other) <= selected) return false;
+  }
+  return true;
+}
+
 export type WeighBillMatchResult = { ok: boolean; title: string; message: string };
 
+/**
+ * Truck and party must be on the bill. The unit / "to" is often not printed on weighment
+ * slips, so the unit the user selected is accepted.
+ */
 export function matchWeighBillToTrip(opts: {
   selectedTruck?: string | null;
   selectedParty?: string | null;
@@ -597,6 +653,8 @@ export function matchWeighBillToTrip(opts: {
   billUnit?: string | null;
   billHeading?: string | null;
   billOcr?: string | null;
+  /** Party already proven from the box beside the Party Name label. */
+  partyVerified?: boolean;
 }): WeighBillMatchResult {
   const selectedTruck = normalizeVehicleNo(opts.selectedTruck);
   const billTruck = normalizeVehicleNo(opts.billTruck);
@@ -623,8 +681,7 @@ export function matchWeighBillToTrip(opts: {
   }
 
   const selectedParty = opts.selectedParty || '';
-  const selectedUnit = opts.selectedUnit || '';
-  if (!selectedParty || !selectedUnit) {
+  if (!selectedParty || !opts.selectedUnit) {
     return {
       ok: false,
       title: 'Select Party And Unit',
@@ -633,27 +690,12 @@ export function matchWeighBillToTrip(opts: {
   }
 
   const sources = [opts.billParty, opts.billUnit, opts.billHeading, opts.billOcr];
-  const partyOk = nameAppearsOnBill(selectedParty, sources);
-  const unitOk = nameAppearsOnBill(selectedUnit, sources);
-  if (!partyOk && !unitOk) {
-    return {
-      ok: false,
-      title: 'Party And Unit Mismatch',
-      message: `Bill party (${opts.billParty || opts.billHeading || 'not found'}) and unit (${opts.billUnit || opts.billHeading || 'not found'}) do not match selected party (${selectedParty}) and unit (${selectedUnit}). Trip entry cannot start.`,
-    };
-  }
+  const partyOk = !!opts.partyVerified || nameAppearsOnBill(selectedParty, sources);
   if (!partyOk) {
     return {
       ok: false,
       title: 'Party Name Mismatch',
       message: `Party on the bill (${opts.billParty || opts.billHeading || 'not found'}) does not match selected party (${selectedParty}). Trip entry cannot start.`,
-    };
-  }
-  if (!unitOk) {
-    return {
-      ok: false,
-      title: 'Unit Name Mismatch',
-      message: `Unit / heading on the bill (${opts.billUnit || opts.billHeading || 'not found'}) does not match selected unit (${selectedUnit}). Trip entry cannot start.`,
     };
   }
 
