@@ -2,7 +2,15 @@
  * Weighment bill parser checks on OCR-style text (made-up numbers, real layouts).
  * Run: npm run test:weighbill
  */
-import { OCR_PASS_SEPARATOR, matchWeighBillToTrip, nameAppearsOnBill, parseWeighBillText, partyMatchesFieldReads } from '../src/utils/parseWeighBill';
+import {
+  OCR_PASS_SEPARATOR,
+  matchWeighBillToTrip,
+  nameAppearsOnBill,
+  parseWeighBillText,
+  partyMatchesFieldReads,
+  pickVehicleNo,
+  truckMatchesFieldReads,
+} from '../src/utils/parseWeighBill';
 
 let passed = 0;
 let failed = 0;
@@ -122,6 +130,21 @@ const slipNoUnit = { selectedTruck: 'TN52D1234', selectedParty: 'KRISHI NUTRITIO
 check('unit not on bill, party verified -> ok', matchWeighBillToTrip({ ...slipNoUnit, partyVerified: true }).ok, true);
 check('party not found -> mismatch', matchWeighBillToTrip(slipNoUnit).title, 'Party Name Mismatch');
 check('truck differs -> mismatch', matchWeighBillToTrip({ ...slipNoUnit, billTruck: 'TN33AB9999', partyVerified: true }).title, 'Truck Number Mismatch');
+
+// 12. Truck number: certificate / address text never becomes a plate; Truck No and Vehicle No both work.
+check('ISO 22000 is not a plate', pickVehicleNo('AN ISO 22000 GMP & HACCP\nAN 1SO 22000', 'TN33AW7171'), null);
+check('stray address plate is not a mismatch', pickVehicleNo('PERUNDLIRAI- 638 052', 'TN33AW7171'), null);
+check('Truck No read', pickVehicleNo('Truck No TN33AL4720', 'TN33AL4720'), 'TN33AL4720');
+check('Vehicle No read', pickVehicleNo('VEHICLE No. TN52D3441', 'TN52D3441'), 'TN52D3441');
+check('VECHILE No read', pickVehicleNo('VECHILE NO : TN 33 AW 7171', 'TN33AW7171'), 'TN33AW7171');
+check('labelled other truck is a mismatch', pickVehicleNo('Truck No TN28BK1122', 'TN33AW7171'), 'TN28BK1122');
+
+// 13. Faint plate read from the Vehicle No box: closest fleet truck only.
+const fleet = ['TN52D3441', 'TN33AW7171', 'TN33AL4720'];
+check('TNS2D 3441 -> TN52D3441', truckMatchesFieldReads('TN52D3441', ['| TNS2D 3441 | ‘Supper Name'], fleet), true);
+check('look-alike fleet truck -> no', truckMatchesFieldReads('TN33AW7171', ['TN33AW717'], [...fleet, 'TN33AW7172']), false);
+check('wrong truck read -> no', truckMatchesFieldReads('TN33AW7171', ['| TNS2D 3441 |'], fleet), false);
+check('nothing usable -> no', truckMatchesFieldReads('TN33AW7171', ['| |', 'Ty'], fleet), false);
 
 console.log(`weigh bill parser: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

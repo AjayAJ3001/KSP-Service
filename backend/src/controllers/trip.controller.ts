@@ -4,7 +4,16 @@ import { AppError, asyncHandler } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import { createAuditLog } from '../utils/auditLog';
 import { applyOwnerScope, applyVehicleScope, assertOwnerVehicle, assertOwnerVehicleAsync, assertTripInOwnerScope, hasFleetWideAccess, isCompanyOperatorUserId, isFleetScoped, sqlManagerVisibleTrip } from '../utils/ownerScope';
-import { matchWeighBillToTrip, normalizeVehicleNo, parseWeighBillText, partyMatchesFieldReads, vehicleNosMatch } from '../utils/parseWeighBill';
+import {
+  matchWeighBillToTrip,
+  normalizeVehicleNo,
+  nameAppearsOnBill,
+  namesLooselyMatch,
+  parseWeighBillText,
+  partyMatchesFieldReads,
+  truckMatchesFieldReads,
+  vehicleNosMatch,
+} from '../utils/parseWeighBill';
 import { decodeBillImage, hashBillImage, ocrWeighBill } from '../utils/weighBillOcr';
 import { assertManagerCanDisburse } from '../utils/managerWallet';
 import { attachTripLedgers, lockDriverMoney, recomputeDriverSettlements } from '../utils/driverLedger';
@@ -86,21 +95,26 @@ export const parseWeighBill = asyncHandler(async (req: AuthRequest, res: Respons
   const destPromise = query(
     `SELECT DISTINCT to_location FROM routes WHERE status <> 'INACTIVE' AND to_location IS NOT NULL`
   );
-  const partiesPromise = query(`SELECT name FROM parties WHERE status <> 'INACTIVE'`);
+  const [partiesRes, trucksRes] = await Promise.all([
+    query(`SELECT name FROM parties WHERE status <> 'INACTIVE'`),
+    query(`SELECT lorry_number FROM vehicles WHERE status <> 'INACTIVE'`),
+  ]);
+  const knownParties = partiesRes.rows.map((r: any) => String(r.name));
+  const knownTrucks = trucksRes.rows.map((r: any) => String(r.lorry_number));
+  const selectedTruck = expected_vehicle_no ? String(expected_vehicle_no) : null;
+  const selectedParty = expected_party_name ? String(expected_party_name) : null;
   let ocrText = '';
   let partyReads: string[] = [];
+  let truckReads: string[] = [];
   try {
-    const ocr = await ocrWeighBill(buffer, {
-      vehicleNo: expected_vehicle_no ? String(expected_vehicle_no) : null,
-      partyName: expected_party_name ? String(expected_party_name) : null,
-    });
+    const ocr = await ocrWeighBill(buffer, { vehicleNo: selectedTruck, partyName: selectedParty, knownTrucks, knownParties });
     ocrText = ocr.text;
     partyReads = ocr.partyReads;
+    truckReads = ocr.truckReads;
   } catch {
     ocrText = '';
   }
   const destRes = await destPromise;
-  const partiesRes = await partiesPromise;
   const parsed = parseWeighBillText(
     ocrText,
     expected_vehicle_no ? String(expected_vehicle_no) : null,
@@ -121,27 +135,55 @@ export const parseWeighBill = asyncHandler(async (req: AuthRequest, res: Respons
     throw new AppError('Could not read weight from this bill. Capture Net Weight, Nett Weight, or Accepted Qty clearly.', 422);
   }
 
+  // Rule: take every detail the bill shows. Block only when the bill clearly shows a DIFFERENT
+  // truck or party. A truck / party that is printed too faintly to read is taken from the
+  // manager's selection, and the app is told so (truck_from_selection / party_from_selection).
+  const truckOnBill = !!parsed.vehicle_no && vehicleNosMatch(parsed.vehicle_no, selectedTruck);
+  const truckInBox = truckMatchesFieldReads(selectedTruck, truckReads, knownTrucks);
+  const otherTruckInBox =
+    knownTrucks.find((t) => !vehicleNosMatch(t, selectedTruck) && truckMatchesFieldReads(t, truckReads, knownTrucks)) || null;
+  // pickVehicleNo only reports a different plate when it is printed beside a Truck / Vehicle label.
+  const truckConflict = !truckOnBill && !truckInBox && (!!parsed.vehicle_no || otherTruckInBox);
+  const truckFromSelection = !!selectedTruck && !truckOnBill && !truckInBox && !truckConflict;
+
+  const partyOnBill =
+    nameAppearsOnBill(selectedParty, [parsed.party_name, parsed.unit_name, parsed.heading_name, ocrText]) ||
+    partyMatchesFieldReads(selectedParty, partyReads, knownParties);
+  const partyConflict =
+    !partyOnBill &&
+    knownParties.some(
+      (p) =>
+        !namesLooselyMatch(p, selectedParty) &&
+        ((!!parsed.party_name && namesLooselyMatch(p, parsed.party_name)) ||
+          partyMatchesFieldReads(p, partyReads, knownParties))
+    );
+  const partyFromSelection = !!selectedParty && !partyOnBill && !partyConflict;
+
   const match = matchWeighBillToTrip({
-    selectedTruck: expected_vehicle_no ? String(expected_vehicle_no) : null,
-    selectedParty: expected_party_name ? String(expected_party_name) : null,
+    selectedTruck,
+    selectedParty,
     selectedUnit: expected_unit_name ? String(expected_unit_name) : null,
-    billTruck: parsed.vehicle_no,
+    billTruck: parsed.vehicle_no || otherTruckInBox,
     billParty: parsed.party_name,
     billUnit: parsed.unit_name,
     billHeading: parsed.heading_name,
     billOcr: ocrText,
-    partyVerified: partyMatchesFieldReads(
-      expected_party_name ? String(expected_party_name) : null,
-      partyReads,
-      partiesRes.rows.map((r: any) => String(r.name))
-    ),
+    truckVerified: truckInBox || truckFromSelection,
+    partyVerified: partyOnBill || partyFromSelection,
   });
-  // Once the bill is accepted, report the verified party and the selected unit / "to"
-  // (often not printed on the slip), so later checks on save see the same names.
+  // Once the bill is accepted, report the truck, party and unit / "to" the trip will use,
+  // so later checks on save see the same names.
   const accepted = match.ok
     ? {
+        vehicle_no: String(expected_vehicle_no),
         party_name: String(expected_party_name),
         unit_name: String(expected_unit_name),
+        truck_from_selection: truckFromSelection,
+        party_from_selection: partyFromSelection,
+        notes: [
+          truckFromSelection ? `Truck no not readable on bill — using selected truck ${expected_vehicle_no}` : '',
+          partyFromSelection ? `Party not readable on bill — using selected party ${expected_party_name}` : '',
+        ].filter(Boolean),
       }
     : {};
 

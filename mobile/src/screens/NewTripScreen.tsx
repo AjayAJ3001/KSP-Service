@@ -46,7 +46,8 @@ type Props = NativeStackScreenProps<RootStackParamList, 'NewTrip'>;
 export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
   const { user } = useAuth();
   const userRole = String(user?.role || '').toUpperCase();
-  const canManualEntry = userRole === 'ADMIN';
+  // Automatic = weight only from the uploaded bill. Manual = weight typed in (bill optional).
+  const canManualEntry = userRole === 'ADMIN' || userRole === 'OWNER' || userRole === 'MANAGER';
   const canEditFreight = userRole === 'ADMIN' || userRole === 'OWNER';
   const isManagerWallet = userRole === 'MANAGER' || userRole === 'TRANSPORT_USER';
   const [managerAvailableBalance, setManagerAvailableBalance] = useState(0);
@@ -531,11 +532,15 @@ export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
         `${weightLabel} ${data.goods_weight} MT`,
         data.bill_date ? `Bill date ${data.bill_date}` : '',
         data.vehicle_no ? `Truck / Vehicle No ${data.vehicle_no}` : '',
+        ...(Array.isArray(data.notes) ? data.notes : []),
       ].filter(Boolean).join('  ·  ');
+      const usedSelection = !!(data.truck_from_selection || data.party_from_selection);
       showNotice(
         'success',
         'Trip Entry Can Start',
-        'Truck, party and unit match the bill. Weight is filled for the trip.',
+        usedSelection
+          ? 'Weight read from the bill. Some details were not readable, so your selection is used (see below).'
+          : 'Truck, party and unit match the bill. Weight is filled for the trip.',
         {
           detail: extra,
           actions: [{ label: 'Continue Trip Entry', onPress: closeNotice }],
@@ -563,7 +568,8 @@ export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       allowsEditing: false,
-      quality: 0.42,
+      // Faint weighbridge print needs a sharper photo; 0.42 wiped out dot-matrix plates.
+      quality: 0.7,
       base64: true,
       exif: false,
     });
@@ -581,7 +587,8 @@ export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
     }
     const result = await ImagePicker.launchCameraAsync({
       allowsEditing: false,
-      quality: 0.42,
+      // Faint weighbridge print needs a sharper photo; 0.42 wiped out dot-matrix plates.
+      quality: 0.7,
       base64: true,
       exif: false,
     });
@@ -685,7 +692,8 @@ export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
       });
       return;
     }
-    const usingManualWeight = canManualEntry && (weightEntryMode === 'manual' || !weighBill?.hash);
+    const usingManualWeight =
+      canManualEntry && (weightEntryMode === 'manual' || (userRole === 'ADMIN' && !weighBill?.hash));
     if (!usingManualWeight && !weighBill?.hash) {
       const msg = 'Upload the weighment bill. Weight is taken from Net Weight, Nett Weight, or Accepted Qty.';
       setError(msg);
@@ -1210,10 +1218,14 @@ export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
               <View style={styles.entryModeRow}>
                 <TouchableOpacity
                   style={[styles.entryModeBtn, weightEntryMode === 'upload' && styles.entryModeBtnActive]}
-                  onPress={() => setWeightEntryMode('upload')}
+                  onPress={() => {
+                    setWeightEntryMode('upload');
+                    // Automatic: the weight must come from a bill, so drop a typed-in weight.
+                    if (!weighBill) setGoodsWeight('');
+                  }}
                 >
                   <Text style={[styles.entryModeText, weightEntryMode === 'upload' && styles.entryModeTextActive]}>
-                    Upload weight
+                    Automatic (bill)
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
@@ -1221,7 +1233,7 @@ export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
                   onPress={() => setWeightEntryMode('manual')}
                 >
                   <Text style={[styles.entryModeText, weightEntryMode === 'manual' && styles.entryModeTextActive]}>
-                    Manual entry
+                    Manual (type weight)
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -1277,11 +1289,11 @@ export const NewTripScreen: React.FC<Props> = ({ navigation, route }) => {
                 <Scale size={18} color={COLORS.accent} style={{ marginRight: 10 }} />
                 <TextInput
                   style={styles.innerInput}
-                  placeholder={canManualEntry ? 'Enter weight' : 'From bill'}
+                  placeholder={canManualEntry && weightEntryMode === 'manual' ? 'Enter weight' : 'From bill'}
                   placeholderTextColor={COLORS.textLight}
                   keyboardType="decimal-pad"
                   value={goodsWeight}
-                  editable={canManualEntry}
+                  editable={canManualEntry && weightEntryMode === 'manual'}
                   onChangeText={setGoodsWeight}
                 />
               </View>

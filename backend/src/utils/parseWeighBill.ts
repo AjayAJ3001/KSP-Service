@@ -62,9 +62,17 @@ const plateFromToken = (raw: string) => {
   return formatIndianPlate(repaired);
 };
 
-export const extractVehicleNumbers = (rawText: string): string[] => {
-  const text = String(rawText || '').toUpperCase();
+/** Plates in reading order; `labeled` are the ones printed beside a Truck / Vehicle label. */
+export const extractVehiclePlates = (rawText: string): { labeled: string[]; all: string[] } => {
+  // Certificates and phone numbers look like plates once letters and digits run together
+  // ("AN ISO 22000" -> AN1S02200). Drop them first.
+  const text = String(rawText || '')
+    .toUpperCase()
+    .replace(/\b[I1L|]\s?[S5]\s?[O0]\s*[:\-]?\s*[0-9]{3,5}(?::[0-9]{4})?/g, ' ')
+    .replace(/\b(?:CELL|PHONE|PH|MOBILE|MOB|TEL)\b[^\n]*/g, ' ');
   const found: string[] = [];
+  const labeled: string[] = [];
+  let collectingLabeled = true;
   const add = (value?: string | null) => {
     const token = String(value || '');
     let plate = plateFromToken(token);
@@ -74,12 +82,13 @@ export const extractVehicleNumbers = (rawText: string): string[] => {
       if (embedded) plate = plateFromToken(embedded[0]);
     }
     if (plate && !found.includes(plate)) found.push(plate);
+    if (plate && collectingLabeled && !labeled.includes(plate)) labeled.push(plate);
   };
 
   const labelRe =
     /(?:TRUCK|LORRY|VEHICLE|VECHILE|VEHICAL|VAHICLE|VECICLE|REGN?|REGISTRATION)\s*(?:NO|NUMBER|NUM|NO\.|#)?\s*[:.\-]*\s*([A-Z0-9][A-Z0-9\s./-]{6,18})/g;
-  let labeled: RegExpExecArray | null;
-  while ((labeled = labelRe.exec(text))) add(labeled[1]);
+  let hit: RegExpExecArray | null;
+  while ((hit = labelRe.exec(text))) add(hit[1]);
 
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -90,6 +99,7 @@ export const extractVehicleNumbers = (rawText: string): string[] => {
     }
   }
 
+  collectingLabeled = false;
   const loose = new RegExp(`(${STATE_CODES})\\s*[-./]?\\s*[0-9OIL]{1,2}\\s*[-./]?\\s*[A-Z]{1,3}\\s*[-./]?\\s*[0-9OILSBZG]{3,4}`, 'g');
   let m: RegExpExecArray | null;
   while ((m = loose.exec(text))) add(m[0]);
@@ -98,11 +108,13 @@ export const extractVehicleNumbers = (rawText: string): string[] => {
   const compactRe = new RegExp(`(${STATE_CODES})[0-9OIL]{1,2}[A-Z]{1,3}[0-9OILSBZG]{3,4}`, 'g');
   while ((m = compactRe.exec(compact))) add(m[0]);
 
-  return found;
+  return { labeled, all: found };
 };
 
+export const extractVehicleNumbers = (rawText: string): string[] => extractVehiclePlates(rawText).all;
+
 export const pickVehicleNo = (rawText: string, expectedVehicleNo?: string | null) => {
-  const plates = extractVehicleNumbers(rawText);
+  const { labeled, all: plates } = extractVehiclePlates(rawText);
   const expected = plateFromToken(expectedVehicleNo || '');
   if (expected) {
     if (plates.some((p) => vehicleNosMatch(p, expected))) return expected;
@@ -110,8 +122,11 @@ export const pickVehicleNo = (rawText: string, expectedVehicleNo?: string | null
     const expectedFold = foldPlateChars(expected);
     const expectedLooks = [expectedFold, expectedFold.replace(/^T/, '7'), expectedFold.replace(/^TN/, 'IN')];
     if (expectedLooks.some((look) => compact.includes(look))) return expected;
+    // A different truck counts only when printed beside a Truck / Vehicle label; stray
+    // address or certificate text that looks like a plate must not cause a mismatch.
+    return labeled[0] || null;
   }
-  return plates[0] || null;
+  return labeled[0] || plates[0] || null;
 };
 
 /**
@@ -638,6 +653,47 @@ export function partyMatchesFieldReads(
   return true;
 }
 
+/** Smallest edit distance from `needle` to any part of `hay` (free start and end in hay). */
+const editDistanceWithin = (needle: string, hay: string) => {
+  let prev = new Array(hay.length + 1).fill(0);
+  for (let i = 1; i <= needle.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= hay.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (needle[i - 1] === hay[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return Math.min(...prev);
+};
+
+/**
+ * Text read from the box beside "Vehicle No." / "Truck No." (faint print, e.g. "IN33AW 17)" for TN33AW7171).
+ * The selected truck is accepted only when at most 30% of its plate is wrong and no other
+ * truck in the fleet is as close.
+ */
+export function truckMatchesFieldReads(
+  selectedTruck: string | null | undefined,
+  fieldReads: string[] | null | undefined,
+  knownTrucks: string[] | null | undefined
+): boolean {
+  const selected = foldPlateChars(normalizeVehicleNo(selectedTruck));
+  if (selected.length < 6) return false;
+  const reads = (fieldReads || [])
+    .flatMap((r) => String(r).split(/\r?\n/))
+    .map((line) => foldPlateChars(normalizeVehicleNo(line)))
+    .filter((line) => line.length >= 5);
+  if (!reads.length) return false;
+  const distance = (plate: string) => Math.min(...reads.map((line) => editDistanceWithin(plate, line))) / plate.length;
+  const mine = distance(selected);
+  if (mine > 0.3) return false;
+  for (const other of knownTrucks || []) {
+    const plate = foldPlateChars(normalizeVehicleNo(other));
+    if (plate.length < 6 || plate === selected) continue;
+    if (distance(plate) <= mine) return false;
+  }
+  return true;
+}
+
 export type WeighBillMatchResult = { ok: boolean; title: string; message: string };
 
 /**
@@ -655,9 +711,11 @@ export function matchWeighBillToTrip(opts: {
   billOcr?: string | null;
   /** Party already proven from the box beside the Party Name label. */
   partyVerified?: boolean;
+  /** Truck already proven from the box beside the Vehicle No / Truck No label. */
+  truckVerified?: boolean;
 }): WeighBillMatchResult {
   const selectedTruck = normalizeVehicleNo(opts.selectedTruck);
-  const billTruck = normalizeVehicleNo(opts.billTruck);
+  const billTruck = opts.truckVerified ? selectedTruck : normalizeVehicleNo(opts.billTruck);
   if (!billTruck) {
     return {
       ok: false,
