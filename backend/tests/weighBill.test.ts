@@ -134,6 +134,11 @@ check('truck differs -> mismatch', matchWeighBillToTrip({ ...slipNoUnit, billTru
 // 12. Truck number: certificate / address text never becomes a plate; Truck No and Vehicle No both work.
 check('ISO 22000 is not a plate', pickVehicleNo('AN ISO 22000 GMP & HACCP\nAN 1SO 22000', 'TN33AW7171'), null);
 check('stray address plate is not a mismatch', pickVehicleNo('PERUNDLIRAI- 638 052', 'TN33AW7171'), null);
+check('ANISO22000 (no spaces) is not a plate', pickVehicleNo('R.G.SUNDAR & CO\nANISO22000 GMP & HACCP\nVEHICLE No.', 'TN33AW7171'), null);
+check('AN1SO2200 is not a plate', pickVehicleNo('AN1SO2200 GMP & HACCP Certified Company\nVEHICLE No.\nMATERIAL MAIZE', 'TN33AW7171'), null);
+check('Regd office is not a truck label', pickVehicleNo('Regd.office :Plot No. KK8 TN 2024 AB 1234', 'TN33AW7171'), null);
+check('real plate with 1SO kept', pickVehicleNo('Truck No TN01SO1234', 'TN33AW7171'), 'TN01SO1234');
+check('value on the line under the label', pickVehicleNo('VEHICLE No.\nTN28BK1122\nMaterial MAIZE', 'TN33AW7171'), 'TN28BK1122');
 check('Truck No read', pickVehicleNo('Truck No TN33AL4720', 'TN33AL4720'), 'TN33AL4720');
 check('Vehicle No read', pickVehicleNo('VEHICLE No. TN52D3441', 'TN52D3441'), 'TN52D3441');
 check('VECHILE No read', pickVehicleNo('VECHILE NO : TN 33 AW 7171', 'TN33AW7171'), 'TN33AW7171');

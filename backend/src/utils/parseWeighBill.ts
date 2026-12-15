@@ -65,10 +65,11 @@ const plateFromToken = (raw: string) => {
 /** Plates in reading order; `labeled` are the ones printed beside a Truck / Vehicle label. */
 export const extractVehiclePlates = (rawText: string): { labeled: string[]; all: string[] } => {
   // Certificates and phone numbers look like plates once letters and digits run together
-  // ("AN ISO 22000" -> AN1S02200). Drop them first.
+  // ("AN ISO 22000", or "ANISO22000" / "AN1SO2200" as OCR reads it). Drop them first.
+  // Not after a digit, so a real plate such as TN01SO1234 is kept.
   const text = String(rawText || '')
     .toUpperCase()
-    .replace(/\b[I1L|]\s?[S5]\s?[O0]\s*[:\-]?\s*[0-9]{3,5}(?::[0-9]{4})?/g, ' ')
+    .replace(/(?<![0-9])[I1L|]\s?[S5]\s?[O0]\s*[:\-]?\s*[0-9]{3,5}(?::[0-9]{4})?/g, ' ')
     .replace(/\b(?:CELL|PHONE|PH|MOBILE|MOB|TEL)\b[^\n]*/g, ' ');
   const found: string[] = [];
   const labeled: string[] = [];
@@ -85,18 +86,22 @@ export const extractVehiclePlates = (rawText: string): { labeled: string[]; all:
     if (plate && collectingLabeled && !labeled.includes(plate)) labeled.push(plate);
   };
 
-  const labelRe =
-    /(?:TRUCK|LORRY|VEHICLE|VECHILE|VEHICAL|VAHICLE|VECICLE|REGN?|REGISTRATION)\s*(?:NO|NUMBER|NUM|NO\.|#)?\s*[:.\-]*\s*([A-Z0-9][A-Z0-9\s./-]{6,18})/g;
+  // Only the text right after a Truck / Vehicle label counts as "the bill's truck"
+  // (plain "REG" is not a label: it appears in "Regd. office").
+  const LABEL = String.raw`\b(?:TRUCK|LORRY|VEHICLE|VECHILE|VEHICAL|VAHICLE|VECICLE|REGN|REGISTRATION)\b`;
+  const labelRe = new RegExp(`${LABEL}\\s*(?:NO|NUMBER|NUM|NO\\.|#)?\\s*[:.\\-]*\\s*([A-Z0-9][A-Z0-9\\s./-]{6,18})`, 'g');
   let hit: RegExpExecArray | null;
   while ((hit = labelRe.exec(text))) add(hit[1]);
 
+  // Label and value on separate lines (column layouts): the value is the next short line.
   const lines = text.split(/\r?\n/);
+  const labelOnly = new RegExp(`${LABEL}|வண்டி`);
   for (let i = 0; i < lines.length; i++) {
-    if (/(TRUCK|LORRY|VEHICLE|VECHILE|VEHICAL|VAHICLE|வண்டி|REGN?)/i.test(lines[i])) {
-      add(lines[i]);
-      add(lines[i + 1] || '');
-      add(`${lines[i]} ${lines[i + 1] || ''}`);
-    }
+    const at = lines[i].search(labelOnly);
+    if (at < 0) continue;
+    add(lines[i].slice(at));
+    const next = lines[i + 1] || '';
+    if (normalizeVehicleNo(next).length <= 14) add(next);
   }
 
   collectingLabeled = false;

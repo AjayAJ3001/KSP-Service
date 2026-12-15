@@ -2,6 +2,7 @@ import http from 'http';
 import { execSync } from 'child_process';
 import app, { getLanIpv4Addresses } from './app';
 import pool from './config/database';
+import { warmupWeighBillOcr } from './utils/weighBillOcr';
 
 const PORT = parseInt(process.env.PORT || '5000', 10);
 
@@ -98,6 +99,8 @@ const startServer = async () => {
       console.log(`   Environment: ${process.env.NODE_ENV || 'development'}`);
       console.log(`   Health: http://localhost:${PORT}/health`);
       lanIps.forEach((ip) => console.log(`   LAN:     http://${ip}:${PORT}/health`));
+      // Load the bill reader now so the first bill upload is fast.
+      warmupWeighBillOcr();
     });
 
     // Graceful shutdown handling for nodemon and terminal stops
