@@ -805,12 +805,12 @@ const styles = StyleSheet.create({
     borderBottomColor: COLORS.border,
     gap: 10,
   },
-  searchRow: {
+  searchRow: { flexWrap: 'wrap', justifyContent: 'flex-end', rowGap: 8,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
-  searchBar: {
+  searchBar: { minWidth: '100%',
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',

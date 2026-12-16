@@ -1121,8 +1121,8 @@ const SectionTitle: React.FC<{ icon: React.ReactNode; label: string }> = ({ icon
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.background },
   header: { padding: SPACING.md, backgroundColor: COLORS.white, borderBottomWidth: 1, borderBottomColor: COLORS.border, gap: SPACING.sm },
-  searchRow: { flexDirection: 'row', gap: SPACING.sm, alignItems: 'center' },
-  searchBar: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: SPACING.sm, backgroundColor: COLORS.surface, borderRadius: RADIUS.md, paddingHorizontal: SPACING.md, paddingVertical: 10, borderWidth: 1, borderColor: COLORS.border },
+  searchRow: { flexWrap: 'wrap', justifyContent: 'flex-end', rowGap: 8, flexDirection: 'row', gap: SPACING.sm, alignItems: 'center' },
+  searchBar: { minWidth: '100%', flex: 1, flexDirection: 'row', alignItems: 'center', gap: SPACING.sm, backgroundColor: COLORS.surface, borderRadius: RADIUS.md, paddingHorizontal: SPACING.md, paddingVertical: 10, borderWidth: 1, borderColor: COLORS.border },
   searchInput: { flex: 1, fontSize: 14, color: COLORS.text },
   addBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: COLORS.accent, borderRadius: RADIUS.md, paddingHorizontal: 14, paddingVertical: 10 },
   addBtnTxt: { color: '#fff', fontWeight: '700', fontSize: 13 },

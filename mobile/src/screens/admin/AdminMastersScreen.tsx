@@ -142,6 +142,10 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
   const [unloadingUnitNumber, setUnloadingUnitNumber] = useState('');
   const [unloadingRatePerTon, setUnloadingRatePerTon] = useState('');
   const [unloadingDesc, setUnloadingDesc] = useState('');
+  const [unloadingRouteId, setUnloadingRouteId] = useState<number | null>(null);
+  const [unloadingPartyUnits, setUnloadingPartyUnits] = useState<Route[]>([]);
+  const [unloadingUnitsLoading, setUnloadingUnitsLoading] = useState(false);
+  const [unloadingOpenSelect, setUnloadingOpenSelect] = useState<'party' | 'unit' | null>(null);
 
   // Form states - BATA
   const [isBataModalOpen, setIsBataModalOpen] = useState(false);
@@ -457,9 +461,37 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
   };
 
   // ================= UNLOADING ACTIONS =================
+  // Units of the chosen party = its active routes (what New Trip shows as "Unit").
+  const loadUnloadingPartyUnits = async (partyId: number | null) => {
+    setUnloadingPartyUnits([]);
+    if (!partyId) return;
+    try {
+      setUnloadingUnitsLoading(true);
+      const res = await adminRouteService.getRoutes({ party_id: partyId, status: 'ACTIVE', limit: 100 });
+      setUnloadingPartyUnits(res.data.items || []);
+    } catch (e: any) {
+      Alert.alert('Error', e.message || 'Could not load units for this party.');
+    } finally {
+      setUnloadingUnitsLoading(false);
+    }
+  };
+
+  const selectUnloadingParty = (partyId: number) => {
+    setUnloadingPartyId(partyId);
+    setUnloadingUnitName('');
+    setUnloadingRouteId(null);
+    setUnloadingOpenSelect(null);
+    loadUnloadingPartyUnits(partyId);
+  };
+
   const openAddUnloading = () => {
     setEditingUnloading(null);
-    setUnloadingPartyId(partiesList.length > 0 ? partiesList[0].id : null);
+    setUnloadingPartyId(null);
+    setUnloadingRouteId(null);
+    setUnloadingPartyUnits([]);
+    setUnloadingOpenSelect('party');
+    // Pick up parties added since this screen opened.
+    adminPartyService.getParties({ limit: 100 }).then((res) => setPartiesList(res.data.items || [])).catch(() => {});
     setUnloadingUnitName('');
     setUnloadingUnitNumber('');
     setUnloadingRatePerTon('');
@@ -471,6 +503,9 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
     setEditingUnloading(ul);
     setUnloadingPartyId(ul.party_id);
     setUnloadingUnitName(ul.unit_name);
+    setUnloadingRouteId(ul.route_id ?? null);
+    setUnloadingOpenSelect(null);
+    loadUnloadingPartyUnits(ul.party_id);
     setUnloadingUnitNumber(ul.unit_number !== undefined && ul.unit_number !== null ? String(ul.unit_number) : '');
     setUnloadingRatePerTon(String(ul.rate_per_ton));
     setUnloadingDesc(ul.description || '');
@@ -479,13 +514,15 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
 
   const handleSaveUnloading = async () => {
     if (!unloadingPartyId) return Alert.alert('Required', 'Please select a party');
-    if (!unloadingUnitName.trim()) return Alert.alert('Required', 'Unit name is required');
+    if (!unloadingUnitName.trim()) return Alert.alert('Required', 'Select the unit');
     if (!unloadingRatePerTon) return Alert.alert('Required', 'Rate per ton is required');
 
     try {
       const payload: any = {
         party_id: unloadingPartyId,
         unit_name: unloadingUnitName.trim(),
+        // Linked to the unit itself, so trips to this unit pick this rate exactly.
+        route_id: unloadingRouteId,
         unit_number: unloadingUnitNumber ? parseInt(unloadingUnitNumber) : undefined,
         rate_per_ton: parseFloat(unloadingRatePerTon) || 0,
         description: unloadingDesc.trim() || undefined,
@@ -1389,7 +1426,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
       {/* ── Add / Edit Unit Modal ── */}
       <Modal visible={isUnitModalOpen} transparent animationType="slide" onRequestClose={() => setIsUnitModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingUnit ? `Edit Unit #${editingUnit.id}` : 'Add Unit Master'}</Text>
               <TouchableOpacity onPress={() => setIsUnitModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
@@ -1402,14 +1439,14 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsUnitModalOpen(false)}><Text style={styles.cancelText}>Cancel</Text></TouchableOpacity>
               <TouchableOpacity style={styles.submitBtn} onPress={handleSaveUnit}><Text style={styles.submitText}>{editingUnit ? 'Save Changes' : 'Save Unit'}</Text></TouchableOpacity>
             </View>
-          </View>
+          </ScrollView>
         </View>
       </Modal>
 
       {/* ── Add / Edit Route Modal ── */}
       <Modal visible={isRouteModalOpen} transparent animationType="slide" onRequestClose={() => setIsRouteModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingRoute ? `Edit Route #${editingRoute.id}` : 'Add Route'}</Text>
               <TouchableOpacity onPress={() => setIsRouteModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
@@ -1444,14 +1481,14 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsRouteModalOpen(false)}><Text style={styles.cancelText}>Cancel</Text></TouchableOpacity>
               <TouchableOpacity style={styles.submitBtn} onPress={handleSaveRoute}><Text style={styles.submitText}>{editingRoute ? 'Save Changes' : 'Save Route'}</Text></TouchableOpacity>
             </View>
-          </View>
+          </ScrollView>
         </View>
       </Modal>
 
       {/* ── Add / Edit Cleaning Modal ── */}
       <Modal visible={isCleaningModalOpen} transparent animationType="slide" onRequestClose={() => setIsCleaningModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingCleaning ? `Edit Cleaning Rate` : 'Add Cleaning Rate'}</Text>
               <TouchableOpacity onPress={() => setIsCleaningModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
@@ -1521,39 +1558,77 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsCleaningModalOpen(false)}><Text style={styles.cancelText}>Cancel</Text></TouchableOpacity>
               <TouchableOpacity style={styles.submitBtn} onPress={handleSaveCleaning}><Text style={styles.submitText}>{editingCleaning ? 'Save Changes' : 'Save Rate'}</Text></TouchableOpacity>
             </View>
-          </View>
+          </ScrollView>
         </View>
       </Modal>
 
       {/* ── Add / Edit Unloading Modal ── */}
       <Modal visible={isUnloadingModalOpen} transparent animationType="slide" onRequestClose={() => setIsUnloadingModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <ScrollView contentContainerStyle={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingUnloading ? 'Edit Unloading Rate' : 'Add Unloading Rate'}</Text>
               <TouchableOpacity onPress={() => setIsUnloadingModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
             </View>
             
-            <Text style={styles.label}>Select Party *</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexDirection: 'row', marginBottom: 8 }}>
-              {partiesList.map((p) => (
-                <TouchableOpacity
-                  key={p.id}
-                  style={[
-                    styles.partySelectChip,
-                    unloadingPartyId === p.id && styles.partySelectChipActive,
-                  ]}
-                  onPress={() => setUnloadingPartyId(p.id)}
-                >
-                  <Text style={[styles.partySelectText, unloadingPartyId === p.id && styles.partySelectTextActive]}>
-                    {p.name}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
+            <Text style={styles.label}>Party *</Text>
+            <TouchableOpacity style={styles.selectBox} onPress={() => setUnloadingOpenSelect(unloadingOpenSelect === 'party' ? null : 'party')}>
+              <Text style={[styles.selectText, !unloadingPartyId && styles.selectPlaceholder]} numberOfLines={1}>
+                {partiesList.find((p) => p.id === unloadingPartyId)?.name || 'Select party'}
+              </Text>
+              <ChevronDown size={16} color={COLORS.textMuted} />
+            </TouchableOpacity>
+            {unloadingOpenSelect === 'party' ? (
+              <ScrollView style={styles.selectList} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                {partiesList.filter((p) => p.status === 'ACTIVE' || p.id === unloadingPartyId).length === 0 ? (
+                  <Text style={styles.selectEmpty}>No parties. Add a party first.</Text>
+                ) : (
+                  partiesList
+                    .filter((p) => p.status === 'ACTIVE' || p.id === unloadingPartyId)
+                    .map((p) => (
+                      <TouchableOpacity key={p.id} style={[styles.selectOption, unloadingPartyId === p.id && styles.selectOptionActive]} onPress={() => selectUnloadingParty(p.id)}>
+                        <Text style={[styles.selectOptionText, unloadingPartyId === p.id && styles.selectOptionTextActive]}>{p.name}</Text>
+                      </TouchableOpacity>
+                    ))
+                )}
+              </ScrollView>
+            ) : null}
 
-            <Text style={styles.label}>Unit / Commodity Name *</Text>
-            <TextInput style={styles.input} value={unloadingUnitName} onChangeText={setUnloadingUnitName} placeholder="e.g. Clinker Bags" />
+            <Text style={styles.label}>Unit *</Text>
+            <TouchableOpacity
+              style={[styles.selectBox, !unloadingPartyId && { opacity: 0.5 }]}
+              disabled={!unloadingPartyId}
+              onPress={() => setUnloadingOpenSelect(unloadingOpenSelect === 'unit' ? null : 'unit')}
+            >
+              <Text style={[styles.selectText, !unloadingUnitName && styles.selectPlaceholder]} numberOfLines={1}>
+                {unloadingUnitName || (unloadingPartyId ? 'Select unit' : 'Select party first')}
+              </Text>
+              {unloadingUnitsLoading ? <ActivityIndicator size="small" color={COLORS.accent} /> : <ChevronDown size={16} color={COLORS.textMuted} />}
+            </TouchableOpacity>
+            {unloadingOpenSelect === 'unit' && unloadingPartyId ? (
+              <ScrollView style={styles.selectList} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                {unloadingPartyUnits.length === 0 ? (
+                  <Text style={styles.selectEmpty}>This party has no units. Add units in Parties → Add → Unit.</Text>
+                ) : (
+                  unloadingPartyUnits.map((r) => {
+                    const picked = unloadingRouteId ? unloadingRouteId === r.id : unloadingUnitName === r.to_location;
+                    return (
+                      <TouchableOpacity
+                        key={r.id}
+                        style={[styles.selectOption, picked && styles.selectOptionActive]}
+                        onPress={() => {
+                          setUnloadingRouteId(r.id);
+                          setUnloadingUnitName(r.to_location);
+                          setUnloadingOpenSelect(null);
+                        }}
+                      >
+                        <Text style={[styles.selectOptionText, picked && styles.selectOptionTextActive]}>{r.to_location}</Text>
+                      </TouchableOpacity>
+                    );
+                  })
+                )}
+              </ScrollView>
+            ) : null}
 
             <Text style={styles.label}>Unit Number (Optional)</Text>
             <TextInput style={styles.input} value={unloadingUnitNumber} onChangeText={setUnloadingUnitNumber} placeholder="e.g. 1" keyboardType="numeric" />
@@ -1575,7 +1650,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
       {/* ── Add / Edit Bata Modal ── */}
       <Modal visible={isBataModalOpen} transparent animationType="slide" onRequestClose={() => setIsBataModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingBata ? 'Edit Driver Bata Rate' : 'Add Driver Bata Rate'}</Text>
               <TouchableOpacity onPress={() => setIsBataModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
@@ -1590,14 +1665,14 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsBataModalOpen(false)}><Text style={styles.cancelText}>Cancel</Text></TouchableOpacity>
               <TouchableOpacity style={styles.submitBtn} onPress={handleSaveBata}><Text style={styles.submitText}>{editingBata ? 'Save Changes' : 'Save Bata'}</Text></TouchableOpacity>
             </View>
-          </View>
+          </ScrollView>
         </View>
       </Modal>
 
       {/* ── Add / Edit Limit Modal ── */}
       <Modal visible={isLimitModalOpen} transparent animationType="slide" onRequestClose={() => setIsLimitModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingLimit ? 'Edit Expense Limit' : 'Add Expense Limit'}</Text>
               <TouchableOpacity onPress={() => setIsLimitModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
@@ -1610,14 +1685,14 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsLimitModalOpen(false)}><Text style={styles.cancelText}>Cancel</Text></TouchableOpacity>
               <TouchableOpacity style={styles.submitBtn} onPress={handleSaveLimit}><Text style={styles.submitText}>{editingLimit ? 'Save Changes' : 'Save Limit'}</Text></TouchableOpacity>
             </View>
-          </View>
+          </ScrollView>
         </View>
       </Modal>
 
       {/* ── Add / Edit Owner Modal ── */}
       <Modal visible={isOwnerModalOpen} transparent animationType="slide" onRequestClose={() => setIsOwnerModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingOwner ? `Edit Owner #${editingOwner.id}` : 'Add Vehicle Owner'}</Text>
               <TouchableOpacity onPress={() => setIsOwnerModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
@@ -1630,14 +1705,14 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsOwnerModalOpen(false)}><Text style={styles.cancelText}>Cancel</Text></TouchableOpacity>
               <TouchableOpacity style={styles.submitBtn} onPress={handleSaveOwner}><Text style={styles.submitText}>{editingOwner ? 'Save Changes' : 'Save Owner'}</Text></TouchableOpacity>
             </View>
-          </View>
+          </ScrollView>
         </View>
       </Modal>
 
       {/* ── Add / Edit Owner Advance Modal ── */}
       <Modal visible={isAdvanceModalOpen} transparent animationType="slide" onRequestClose={() => setIsAdvanceModalOpen(false)}>
         <View style={styles.modalOverlay}>
-          <ScrollView contentContainerStyle={styles.modalContent}>
+          <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalContent} keyboardShouldPersistTaps="handled">
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{editingAdvance ? `Edit Advance #${editingAdvance.id}` : 'Give Owner Advance'}</Text>
               <TouchableOpacity onPress={() => setIsAdvanceModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
@@ -1811,10 +1886,11 @@ const styles = StyleSheet.create({
     color: COLORS.primaryDark,
     fontWeight: '800',
   },
+  // Title on its own line, buttons on the next one: on a phone the Add button no longer gets cut off.
   contentHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    gap: 8,
     padding: SPACING.md,
     backgroundColor: COLORS.white,
     borderBottomWidth: 1,
@@ -2007,6 +2083,10 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0,0,0,0.5)',
     justifyContent: 'center',
     padding: SPACING.md,
+  },
+  modalScroll: {
+    flexGrow: 0,
+    maxHeight: '100%',
   },
   modalContent: {
     backgroundColor: COLORS.white,

@@ -783,12 +783,12 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: COLORS.border,
   },
-  searchRow: {
+  searchRow: { flexWrap: 'wrap', justifyContent: 'flex-end', rowGap: 8,
     flexDirection: 'row',
     gap: 8,
     marginBottom: 10,
   },
-  searchBar: {
+  searchBar: { minWidth: '100%',
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
