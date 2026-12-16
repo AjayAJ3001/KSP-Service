@@ -9,6 +9,8 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import {
   Building2,
@@ -25,11 +27,13 @@ import {
   RefreshCw,
   Printer,
   Download,
+  Navigation,
 } from 'lucide-react-native';
 import { shareMastersPdf, downloadMastersPdf } from '../../utils/pdfGenerator';
 import { PdfExportButtons } from '../../components/PdfExportButtons';
-import { adminPartyService } from '../../services/adminService';
+import { adminPartyService, adminRouteService } from '../../services/adminService';
 import { Party } from '../../types';
+import { PartyUnitsManager } from '../../components/PartyUnitsManager';
 import { COLORS, SPACING, RADIUS, SHADOWS } from '../../constants/theme';
 import { DetailsSheet } from '../../components/DetailsSheet';
 import { ViewChip } from '../../components/ViewChip';
@@ -53,6 +57,35 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
   const [mobileNumber, setMobileNumber] = useState('');
   const [address, setAddress] = useState('');
 
+  // Active unit names per party, shown on each party card.
+  const [unitsByParty, setUnitsByParty] = useState<Record<number, string[]>>({});
+
+  const loadUnitNames = useCallback(async () => {
+    try {
+      const res = await adminRouteService.getRoutes({ limit: 1000, status: 'ACTIVE' });
+      const map: Record<number, string[]> = {};
+      (res.data.items || []).forEach((r) => {
+        if (!r.party_id) return;
+        (map[r.party_id] = map[r.party_id] || []).push(r.to_location);
+      });
+      setUnitsByParty(map);
+    } catch {
+      // Card unit names are only a summary; the edit form loads the full list.
+    }
+  }, []);
+
+  // "Add" asks what to add; "Unit" opens a party picker + unit form.
+  const [isChooserOpen, setIsChooserOpen] = useState(false);
+  const [isAddUnitOpen, setIsAddUnitOpen] = useState(false);
+  const [unitPartyId, setUnitPartyId] = useState<number | null>(null);
+
+  const openAddUnit = (partyId: number | null = null) => {
+    setIsChooserOpen(false);
+    if (parties.length === 0) return Alert.alert('No parties', 'Add a party first, then add its units.');
+    setUnitPartyId(partyId);
+    setIsAddUnitOpen(true);
+  };
+
   const loadParties = useCallback(async () => {
     try {
       setIsLoading(true);
@@ -68,7 +101,8 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
 
   useEffect(() => {
     loadParties();
-  }, [loadParties]);
+    loadUnitNames();
+  }, [loadParties, loadUnitNames]);
 
   const filteredParties = parties.filter((p) => {
     if (search) {
@@ -120,11 +154,12 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
         Alert.alert('Updated', 'Party details updated.');
       } else {
         await adminPartyService.createParty(payload);
-        Alert.alert('Created', `Party ${name} created.`);
+        Alert.alert('Created', `Party ${name} created. Use Add → Unit to add its units.`);
       }
 
       setIsModalOpen(false);
       loadParties();
+      loadUnitNames();
     } catch (e: any) {
       Alert.alert('Save Failed', e.message);
     } finally {
@@ -231,7 +266,7 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
             onDownload={handleDownloadPdf}
           />
 
-          <TouchableOpacity style={styles.addBtn} onPress={openAddModal}>
+          <TouchableOpacity style={styles.addBtn} onPress={() => setIsChooserOpen(true)}>
             <Plus size={16} color={COLORS.white} />
             <Text style={styles.addBtnText}>Add</Text>
           </TouchableOpacity>
@@ -313,9 +348,20 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
                   </View>
                 ) : null}
 
+                <View style={styles.unitsLine}>
+                  <Navigation size={12} color="#1d4ed8" />
+                  <Text style={styles.unitsLineText} numberOfLines={2}>
+                    {unitsByParty[p.id]?.length ? `Units: ${unitsByParty[p.id].join(', ')}` : 'No units yet'}
+                  </Text>
+                </View>
+
                 {/* Actions */}
                 <View style={styles.cardActions}>
                   <ViewChip compact onPress={() => setViewParty(p)} />
+                  <TouchableOpacity style={[styles.toggleBtn, styles.unitsBtn]} onPress={() => openAddUnit(p.id)}>
+                    <Navigation size={12} color="#1d4ed8" />
+                    <Text style={[styles.toggleBtnText, { color: '#1d4ed8' }]}>Edit Units</Text>
+                  </TouchableOpacity>
                   <TouchableOpacity
                     style={[styles.toggleBtn, { backgroundColor: isActive ? '#fef2f2' : '#ecfdf5' }]}
                     onPress={() => handleToggleStatus(p)}
@@ -338,8 +384,8 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
         transparent={true}
         onRequestClose={() => setIsModalOpen(false)}
       >
-        <View style={styles.modalOverlay}>
-          <ScrollView contentContainerStyle={styles.modalContent}>
+        <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+          <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
                 {editingParty ? `Edit ${editingParty.name}` : 'Register New Party'}
@@ -348,7 +394,7 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
                 <X size={20} color={COLORS.text} />
               </TouchableOpacity>
             </View>
-
+            <ScrollView style={styles.modalBody} contentContainerStyle={styles.modalBodyContent} keyboardShouldPersistTaps="handled">
             <Text style={styles.label}>Party / Company Name *</Text>
             <TextInput
               style={styles.input}
@@ -383,6 +429,8 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
               multiline
             />
 
+            </ScrollView>
+
             <View style={styles.modalActions}>
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsModalOpen(false)}>
                 <Text style={styles.cancelBtnText}>Cancel</Text>
@@ -395,9 +443,86 @@ export const AdminPartiesScreen: React.FC<{ navigation: any }> = ({ navigation }
                 )}
               </TouchableOpacity>
             </View>
-          </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+      {/* Add: choose Party or Unit */}
+      <Modal visible={isChooserOpen} transparent animationType="fade" onRequestClose={() => setIsChooserOpen(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>What do you want to add?</Text>
+              <TouchableOpacity onPress={() => setIsChooserOpen(false)}>
+                <X size={20} color={COLORS.text} />
+              </TouchableOpacity>
+            </View>
+            <TouchableOpacity
+              style={styles.choiceBtn}
+              onPress={() => {
+                setIsChooserOpen(false);
+                openAddModal();
+              }}
+            >
+              <Building2 size={20} color={COLORS.primary} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.choiceTitle}>Party</Text>
+                <Text style={styles.choiceSub}>Register a new party / company</Text>
+              </View>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.choiceBtn} onPress={() => openAddUnit()}>
+              <Navigation size={20} color="#1d4ed8" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.choiceTitle}>Unit</Text>
+                <Text style={styles.choiceSub}>Pick a party and add its unit</Text>
+              </View>
+            </TouchableOpacity>
+          </View>
         </View>
       </Modal>
+
+      {/* Add Unit: pick party, then add units for it */}
+      <Modal visible={isAddUnitOpen} transparent animationType="slide" onRequestClose={() => setIsAddUnitOpen(false)}>
+        <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Units</Text>
+              <TouchableOpacity onPress={() => setIsAddUnitOpen(false)}>
+                <X size={20} color={COLORS.text} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView style={styles.modalBody} contentContainerStyle={styles.modalBodyContent} keyboardShouldPersistTaps="handled">
+              <Text style={styles.label}>Select Party *</Text>
+              <View style={styles.partyChipWrap}>
+                {parties
+                  .filter((p) => p.status === 'ACTIVE' || p.id === unitPartyId)
+                  .map((p) => (
+                    <TouchableOpacity
+                      key={p.id}
+                      style={[styles.partyChip, unitPartyId === p.id && styles.partyChipActive]}
+                      onPress={() => setUnitPartyId(p.id)}
+                    >
+                      <Text style={[styles.partyChipText, unitPartyId === p.id && styles.partyChipTextActive]}>{p.name}</Text>
+                    </TouchableOpacity>
+                  ))}
+              </View>
+              {(() => {
+                const party = parties.find((p) => p.id === unitPartyId);
+                return party ? (
+                  <PartyUnitsManager key={party.id} party={party} onChanged={loadUnitNames} />
+                ) : (
+                  <Text style={styles.unitHint}>Select the party first. Its units will show here and you can add new ones.</Text>
+                );
+              })()}
+            </ScrollView>
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={styles.cancelBtn} onPress={() => setIsAddUnitOpen(false)}>
+                <Text style={styles.cancelBtnText}>Done</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
       <DetailsSheet
         visible={!!viewParty}
         title={viewParty ? viewParty.name : 'Party details'}
@@ -519,6 +644,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   partyName: {
+    flexShrink: 1,
     fontSize: 15,
     fontWeight: '800',
     color: COLORS.text,
@@ -585,6 +711,7 @@ const styles = StyleSheet.create({
   },
   cardActions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'flex-end',
     alignItems: 'center',
     gap: 8,
@@ -602,17 +729,132 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
   },
+  choiceBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 14,
+    marginTop: 8,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.lg,
+    backgroundColor: '#f8fafc',
+  },
+  choiceTitle: { fontSize: 14, fontWeight: '800', color: COLORS.text },
+  choiceSub: { fontSize: 11, color: COLORS.textMuted, marginTop: 2 },
+  partyChipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 12 },
+  partyChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: RADIUS.md,
+    backgroundColor: '#f1f5f9',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  partyChipActive: { backgroundColor: COLORS.primary, borderColor: COLORS.primary },
+  partyChipText: { fontSize: 12, fontWeight: '700', color: COLORS.textMuted },
+  partyChipTextActive: { color: COLORS.white },
+  unitsLine: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 4,
+    marginTop: 6,
+  },
+  unitsLineText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1d4ed8',
+  },
+  unitsSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 16,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
+  },
+  unitsSectionTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: COLORS.text,
+  },
+  pendingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
+  },
+  pendingName: { fontSize: 13, fontWeight: '800', color: COLORS.text },
+  pendingSub: { fontSize: 11, color: COLORS.textMuted, marginTop: 2 },
+  addUnitBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#1d4ed8',
+    paddingHorizontal: 12,
+    borderRadius: RADIUS.md,
+  },
+  addUnitBtnText: { fontSize: 12, fontWeight: '800', color: COLORS.white },
+  unitsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#eff6ff',
+  },
+  unitHint: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    marginBottom: 8,
+  },
+  unitEmpty: {
+    fontSize: 12,
+    color: COLORS.textLight,
+    paddingVertical: 10,
+    textAlign: 'center',
+  },
+  unitRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 44,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
+  },
+  unitName: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: COLORS.text,
+  },
+  unitSub: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    marginTop: 2,
+  },
   modalOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.5)',
     justifyContent: 'center',
     padding: SPACING.md,
   },
-  modalContent: {
+  modalCard: {
     backgroundColor: COLORS.white,
     borderRadius: RADIUS.xl,
     padding: SPACING.md,
+    width: '100%',
+    maxHeight: '90%',
     ...SHADOWS.lg,
+  },
+  modalBody: {
+    flexGrow: 0,
+    flexShrink: 1,
+  },
+  modalBodyContent: {
+    paddingBottom: 8,
   },
   modalHeader: {
     flexDirection: 'row',
@@ -649,7 +891,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'flex-end',
     gap: 10,
-    marginTop: 16,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.border,
   },
   cancelBtn: {
     paddingVertical: 8,

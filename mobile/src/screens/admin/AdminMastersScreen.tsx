@@ -33,6 +33,7 @@ import {
   Truck,
   PlusCircle,
   ChevronRight,
+  ChevronDown,
 } from 'lucide-react-native';
 import { shareMastersPdf, downloadMastersPdf, MastersPdfData } from '../../utils/pdfGenerator';
 import { PdfExportButtons } from '../../components/PdfExportButtons';
@@ -123,11 +124,16 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
   const [routeFrom, setRouteFrom] = useState('');
   const [routeTo, setRouteTo] = useState('');
   const [routeRate, setRouteRate] = useState('');
+  const [routePartyId, setRoutePartyId] = useState<number | null>(null);
 
   // Form states - CLEANING
   const [isCleaningModalOpen, setIsCleaningModalOpen] = useState(false);
   const [cleaningUnitName, setCleaningUnitName] = useState('');
   const [cleaningCharge, setCleaningCharge] = useState('');
+  const [cleaningPartyId, setCleaningPartyId] = useState<number | null>(null);
+  const [cleaningPartyUnits, setCleaningPartyUnits] = useState<string[]>([]);
+  const [cleaningUnitsLoading, setCleaningUnitsLoading] = useState(false);
+  const [cleaningOpenSelect, setCleaningOpenSelect] = useState<'party' | 'unit' | null>(null);
 
   // Form states - UNLOADING
   const [isUnloadingModalOpen, setIsUnloadingModalOpen] = useState(false);
@@ -306,6 +312,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
     setRouteFrom('');
     setRouteTo('');
     setRouteRate('');
+    setRoutePartyId(null);
     setIsRouteModalOpen(true);
   };
 
@@ -314,6 +321,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
     setRouteFrom(r.from_location);
     setRouteTo(r.to_location);
     setRouteRate(r.rate_per_unit ? String(r.rate_per_unit) : '');
+    setRoutePartyId(r.party_id ?? null);
     setIsRouteModalOpen(true);
   };
 
@@ -324,6 +332,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
         from_location: routeFrom.trim(),
         to_location: routeTo.trim(),
         rate_per_unit: routeRate ? parseFloat(routeRate) : undefined,
+        party_id: routePartyId ?? undefined,
       };
       if (editingRoute) {
         await adminRouteService.updateRoute(editingRoute.id, payload);
@@ -359,26 +368,60 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
   };
 
   // ================= CLEANING ACTIONS =================
+  // Units of the chosen party = its active routes (what New Trip shows as "Unit").
+  const loadCleaningPartyUnits = async (partyId: number | null) => {
+    setCleaningPartyUnits([]);
+    if (!partyId) return;
+    try {
+      setCleaningUnitsLoading(true);
+      const res = await adminRouteService.getRoutes({ party_id: partyId, status: 'ACTIVE', limit: 100 });
+      const names = Array.from(new Set((res.data.items || []).map((r) => r.to_location).filter(Boolean)));
+      setCleaningPartyUnits(names);
+    } catch (e: any) {
+      Alert.alert('Error', e.message || 'Could not load units for this party.');
+    } finally {
+      setCleaningUnitsLoading(false);
+    }
+  };
+
+  const selectCleaningParty = (partyId: number) => {
+    setCleaningPartyId(partyId);
+    setCleaningUnitName('');
+    setCleaningOpenSelect(null);
+    loadCleaningPartyUnits(partyId);
+  };
+
   const openAddCleaning = () => {
     setEditingCleaning(null);
     setCleaningUnitName('');
     setCleaningCharge('');
+    setCleaningPartyId(null);
+    setCleaningPartyUnits([]);
+    setCleaningOpenSelect('party');
     setIsCleaningModalOpen(true);
+    // Pick up parties added since this screen opened.
+    adminPartyService.getParties({ limit: 100 }).then((res) => setPartiesList(res.data.items || [])).catch(() => {});
   };
 
   const openEditCleaning = (c: CleaningExpenseRate) => {
     setEditingCleaning(c);
     setCleaningUnitName(c.unit_name);
     setCleaningCharge(String(c.cleaning_charge));
+    setCleaningPartyId(c.party_id ?? null);
+    setCleaningOpenSelect(null);
+    loadCleaningPartyUnits(c.party_id ?? null);
     setIsCleaningModalOpen(true);
   };
 
   const handleSaveCleaning = async () => {
-    if (!cleaningUnitName.trim() || !cleaningCharge) return Alert.alert('Required', 'All fields required');
+    if (!cleaningPartyId) return Alert.alert('Required', 'Select the party.');
+    if (!cleaningUnitName.trim()) return Alert.alert('Required', 'Select the unit.');
+    if (!cleaningCharge || !(parseFloat(cleaningCharge) >= 0)) return Alert.alert('Required', 'Enter the cleaning charge.');
     try {
       const payload = {
         unit_name: cleaningUnitName.trim(),
         cleaning_charge: parseFloat(cleaningCharge) || 0,
+        party_id: cleaningPartyId,
       };
       if (editingCleaning) {
         await adminCleaningExpenseRateService.updateCleaningExpenseRate(editingCleaning.id, payload);
@@ -762,7 +805,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
   const getActiveTabPdfData = (): MastersPdfData => {
     switch (activeTab) {
       case 'UNITS':
-        return { tab: 'UNITS', tabLabel: 'Units Master', units };
+        return { tab: 'UNITS', tabLabel: 'Other Master', units };
       case 'ROUTES':
         return { tab: 'ROUTES', tabLabel: 'Routes & Freight Rates', routes };
       case 'CLEANING':
@@ -834,8 +877,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
       {/* Top Tab Bar */}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.tabScroll}>
         {[
-          { id: 'UNITS', label: 'Units Master', icon: Scale },
-          { id: 'ROUTES', label: 'Routes & Rates', icon: MapPin },
+          { id: 'UNITS', label: 'Other Master', icon: Scale },
           { id: 'CLEANING', label: 'Cleaning Charges', icon: Sparkles },
           { id: 'UNLOADING', label: 'Unloading Rates', icon: Layers },
           { id: 'BATA', label: 'Driver Bata %', icon: DollarSign },
@@ -863,7 +905,7 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
       {/* Content Action Header */}
       <View style={styles.contentHeader}>
         <Text style={styles.sectionTitle}>
-          {activeTab === 'UNITS' && `Units Master (${units.length})`}
+          {activeTab === 'UNITS' && `Other Master (${units.length})`}
           {activeTab === 'ROUTES' && `Routes & Rates (${routes.length})`}
           {activeTab === 'CLEANING' && `Cleaning Charges (${cleaningRates.length})`}
           {activeTab === 'UNLOADING' && `Unloading Rates (${unloadingRates.length})`}
@@ -1376,6 +1418,26 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
             <TextInput style={styles.input} value={routeFrom} onChangeText={setRouteFrom} placeholder="e.g. Salem" />
             <Text style={styles.label}>To Location *</Text>
             <TextInput style={styles.input} value={routeTo} onChangeText={setRouteTo} placeholder="e.g. Chennai" />
+            <Text style={styles.label}>Party (this route becomes a unit of the party in New Trip)</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexDirection: 'row', marginBottom: 8 }}>
+              {!editingRoute?.party_id ? (
+                <TouchableOpacity
+                  style={[styles.partySelectChip, routePartyId === null && styles.partySelectChipActive]}
+                  onPress={() => setRoutePartyId(null)}
+                >
+                  <Text style={[styles.partySelectText, routePartyId === null && styles.partySelectTextActive]}>All parties</Text>
+                </TouchableOpacity>
+              ) : null}
+              {partiesList.map((p) => (
+                <TouchableOpacity
+                  key={p.id}
+                  style={[styles.partySelectChip, routePartyId === p.id && styles.partySelectChipActive]}
+                  onPress={() => setRoutePartyId(p.id)}
+                >
+                  <Text style={[styles.partySelectText, routePartyId === p.id && styles.partySelectTextActive]}>{p.name}</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
             <Text style={styles.label}>Standard Rate Per Unit (₹)</Text>
             <TextInput style={styles.input} value={routeRate} onChangeText={setRouteRate} placeholder="0.00" keyboardType="numeric" />
             <View style={styles.modalActions}>
@@ -1394,8 +1456,65 @@ export const AdminMastersScreen: React.FC<{ navigation: any; route: any }> = ({ 
               <Text style={styles.modalTitle}>{editingCleaning ? `Edit Cleaning Rate` : 'Add Cleaning Rate'}</Text>
               <TouchableOpacity onPress={() => setIsCleaningModalOpen(false)}><X size={20} color={COLORS.text} /></TouchableOpacity>
             </View>
-            <Text style={styles.label}>Unit / Commodity Name *</Text>
-            <TextInput style={styles.input} value={cleaningUnitName} onChangeText={setCleaningUnitName} placeholder="e.g. Cement Tanker" />
+            <Text style={styles.label}>Party *</Text>
+            <TouchableOpacity style={styles.selectBox} onPress={() => setCleaningOpenSelect(cleaningOpenSelect === 'party' ? null : 'party')}>
+              <Text style={[styles.selectText, !cleaningPartyId && styles.selectPlaceholder]} numberOfLines={1}>
+                {partiesList.find((p) => p.id === cleaningPartyId)?.name || 'Select party'}
+              </Text>
+              <ChevronDown size={16} color={COLORS.textMuted} />
+            </TouchableOpacity>
+            {cleaningOpenSelect === 'party' ? (
+              <ScrollView style={styles.selectList} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                {partiesList.filter((p) => p.status === 'ACTIVE' || p.id === cleaningPartyId).length === 0 ? (
+                  <Text style={styles.selectEmpty}>No parties. Add a party first.</Text>
+                ) : (
+                  partiesList
+                    .filter((p) => p.status === 'ACTIVE' || p.id === cleaningPartyId)
+                    .map((p) => (
+                      <TouchableOpacity key={p.id} style={[styles.selectOption, cleaningPartyId === p.id && styles.selectOptionActive]} onPress={() => selectCleaningParty(p.id)}>
+                        <Text style={[styles.selectOptionText, cleaningPartyId === p.id && styles.selectOptionTextActive]}>{p.name}</Text>
+                      </TouchableOpacity>
+                    ))
+                )}
+              </ScrollView>
+            ) : null}
+
+            <Text style={styles.label}>Unit *</Text>
+            <TouchableOpacity
+              style={[styles.selectBox, !cleaningPartyId && { opacity: 0.5 }]}
+              disabled={!cleaningPartyId}
+              onPress={() => setCleaningOpenSelect(cleaningOpenSelect === 'unit' ? null : 'unit')}
+            >
+              <Text style={[styles.selectText, !cleaningUnitName && styles.selectPlaceholder]} numberOfLines={1}>
+                {cleaningUnitName || (cleaningPartyId ? 'Select unit' : 'Select party first')}
+              </Text>
+              {cleaningUnitsLoading ? <ActivityIndicator size="small" color={COLORS.accent} /> : <ChevronDown size={16} color={COLORS.textMuted} />}
+            </TouchableOpacity>
+            {cleaningOpenSelect === 'unit' && cleaningPartyId ? (
+              <ScrollView style={styles.selectList} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                {(() => {
+                  const options = cleaningUnitName && !cleaningPartyUnits.includes(cleaningUnitName)
+                    ? [cleaningUnitName, ...cleaningPartyUnits]
+                    : cleaningPartyUnits;
+                  return options.length === 0 ? (
+                    <Text style={styles.selectEmpty}>This party has no units. Add units in Parties → Add → Unit.</Text>
+                  ) : (
+                    options.map((u) => (
+                      <TouchableOpacity
+                        key={u}
+                        style={[styles.selectOption, cleaningUnitName === u && styles.selectOptionActive]}
+                        onPress={() => {
+                          setCleaningUnitName(u);
+                          setCleaningOpenSelect(null);
+                        }}
+                      >
+                        <Text style={[styles.selectOptionText, cleaningUnitName === u && styles.selectOptionTextActive]}>{u}</Text>
+                      </TouchableOpacity>
+                    ))
+                  );
+                })()}
+              </ScrollView>
+            ) : null}
             <Text style={styles.label}>Cleaning Charge (₹) *</Text>
             <TextInput style={styles.input} value={cleaningCharge} onChangeText={setCleaningCharge} placeholder="250" keyboardType="numeric" />
             <View style={styles.modalActions}>
@@ -1824,6 +1943,33 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.sm,
   },
   viewChipText: { fontSize: 11, fontWeight: '800', color: '#1d4ed8' },
+  selectBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+  },
+  selectText: { flex: 1, fontSize: 13, fontWeight: '700', color: COLORS.text },
+  selectPlaceholder: { color: COLORS.textLight, fontWeight: '500' },
+  selectList: {
+    maxHeight: 200,
+    marginTop: 4,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.white,
+  },
+  selectOption: { paddingHorizontal: 12, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
+  selectOptionActive: { backgroundColor: '#eff6ff' },
+  selectOptionText: { fontSize: 13, color: COLORS.text },
+  selectOptionTextActive: { fontWeight: '800', color: COLORS.primary },
+  selectEmpty: { padding: 12, fontSize: 12, color: COLORS.textMuted },
   partySelectChip: {
     paddingHorizontal: 12,
     paddingVertical: 6,

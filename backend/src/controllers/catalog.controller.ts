@@ -156,6 +156,8 @@ export const getFreightRates = asyncHandler(async (req: AuthRequest, res: Respon
   if (route_id) { conditions.push(`fr.route_id = $${paramIdx}`); params.push(route_id); paramIdx++; }
   if (party_id) { conditions.push(`fr.party_id = $${paramIdx}`); params.push(party_id); paramIdx++; }
   if (status) { conditions.push(`fr.status = $${paramIdx}`); params.push(status); paramIdx++; }
+  // An ACTIVE rate on a turned-off unit (route) must not be offered for new trips.
+  if (status === 'ACTIVE') conditions.push(`EXISTS (SELECT 1 FROM routes ar WHERE ar.id = fr.route_id AND ar.status = 'ACTIVE')`);
 
   const where = conditions.join(' AND ');
   const countResult = await query(`SELECT COUNT(*) FROM freight_rates fr WHERE ${where}`, params);

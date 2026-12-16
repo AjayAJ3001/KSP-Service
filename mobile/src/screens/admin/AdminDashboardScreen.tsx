@@ -589,20 +589,8 @@ export const AdminDashboardScreen: React.FC<{ navigation: any }> = ({ navigation
           <View style={[styles.navIconBox, { backgroundColor: '#eef2ff' }]}>
             <Scale size={20} color="#4f46e5" />
           </View>
-          <Text style={styles.navItemTitle}>Units Master</Text>
+          <Text style={styles.navItemTitle}>Other Master</Text>
           <Text style={styles.navItemSub}>Tons, Bags, etc.</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.navItem}
-          onPress={() => navigation.navigate('AdminMasters', { initialTab: 'ROUTES' })}
-          activeOpacity={0.7}
-        >
-          <View style={[styles.navIconBox, { backgroundColor: '#f0fdf4' }]}>
-            <MapPin size={20} color="#16a34a" />
-          </View>
-          <Text style={styles.navItemTitle}>Routes & Rates</Text>
-          <Text style={styles.navItemSub}>Route Freight</Text>
         </TouchableOpacity>
       </View>
       </>
